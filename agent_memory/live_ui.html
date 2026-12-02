@@ -443,7 +443,7 @@
         <div class="brand">
           <svg width="24" height="24" viewBox="0 0 64 64" fill="none" style="flex-shrink:0" role="img" aria-label="agent-memory logo">
             <defs>
-              <mask id="brand-cutout">
+              <mask id="brand-cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
                 <rect width="64" height="64" fill="#FFFFFF"/>
                 <circle cx="21.5" cy="27" r="3.8" fill="#000000"/>
                 <circle cx="38.5" cy="24" r="3.8" fill="#000000"/>
@@ -451,15 +451,17 @@
                 <circle cx="41" cy="31.5" r="4.6" fill="#000000"/>
               </mask>
             </defs>
-            <g transform="scale(0.25)" mask="url(#brand-cutout)">
-              <path class="brand-logo-stroke" d="M114 196 C114 176, 98 172, 78 168 C54 162, 46 138, 54 114 C58 84, 84 62, 122 60 C164 58, 198 80, 204 114 C210 144, 192 172, 160 176 C144 178, 138 186, 138 196"
-                    stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
-              <path class="brand-logo-stroke" d="M114 196 V136 C114 112, 128 96, 154 96"
-                    stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
-              <path class="brand-logo-stroke" d="M114 136 C100 136, 90 124, 86 108"
-                    stroke-width="15" stroke-linecap="round"/>
-              <path class="brand-logo-stroke" d="M114 150 C134 150, 150 140, 164 126"
-                    stroke-width="15" stroke-linecap="round"/>
+            <g mask="url(#brand-cutout)">
+              <g transform="scale(0.25)">
+                <path class="brand-logo-stroke" d="M114 196 C114 176, 98 172, 78 168 C54 162, 46 138, 54 114 C58 84, 84 62, 122 60 C164 58, 198 80, 204 114 C210 144, 192 172, 160 176 C144 178, 138 186, 138 196"
+                      stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+                <path class="brand-logo-stroke" d="M114 196 V136 C114 112, 128 96, 154 96"
+                      stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+                <path class="brand-logo-stroke" d="M114 136 C100 136, 90 124, 86 108"
+                      stroke-width="15" stroke-linecap="round"/>
+                <path class="brand-logo-stroke" d="M114 150 C134 150, 150 140, 164 126"
+                      stroke-width="15" stroke-linecap="round"/>
+              </g>
             </g>
             <g transform="scale(0.25)">
               <circle class="brand-logo-node" cx="86" cy="108" r="10"/>
