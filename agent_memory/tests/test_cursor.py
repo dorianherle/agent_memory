@@ -23,20 +23,19 @@ class McpServerTests(MemoryTestCase):
         except SystemExit as error:
             self.skipTest(str(error))
         names = set(server._tool_manager._tools)
-        self.assertNotIn("memory_state", names)
-        self.assertIn("memory_save", names)
-        self.assertIn("memory_goal_create", names)
-        self.assertIn("memory_goal_list", names)
-        self.assertIn("memory_goal_use", names)
-        self.assertIn("memory_summarize", names)
-        self.assertIn("memory_delete", names)
-        self.assertIn("memory_open_questions", names)
-        self.assertNotIn("memory_check", names)
-        self.assertNotIn("memory_pin", names)
-        self.assertIn("memory_history", names)
-        self.assertNotIn("memory_write_canvas", names)
-        self.assertNotIn("memory_graph_data", names)
-        self.assertNotIn("memory_graph", names)
+        self.assertEqual(
+            names,
+            {
+                "memory_save",
+                "memory_summarize",
+                "memory_find",
+                "memory_history",
+                "memory_delete",
+                "memory_inspect",
+                "memory_inspect_done",
+                "memory_branch",
+            },
+        )
 
     def test_memory_save_tool_checkpoints(self) -> None:
         try:
@@ -149,134 +148,7 @@ class MemoryRootTests(MemoryTestCase):
             self.assertEqual(common.memory_root(), other.resolve())
 
 
-class LiveHtmlTests(MemoryTestCase):
-    def test_write_live_html_creates_shell_and_data(self) -> None:
-        self.save("first step")
-        self.memory.summarize("done first")
-        index = self.memory.write_live_html()
-        data = index.parent / "data.js"
-        self.assertTrue(index.exists())
-        self.assertTrue(data.exists())
-        shell = index.read_text()
-        payload = data.read_text()
-        self.assertIn("agent-memory-live-shell", shell)
-        self.assertIn('content="24"', shell)
-        self.assertIn('id="history"', shell)
-        self.assertIn('id="state"', shell)
-        self.assertIn('id="actions"', shell)
-        self.assertIn("MEMORY STATE", shell)
-        self.assertIn("memory_find", shell)
-        self.assertIn("branch-tab", shell)
-        self.assertIn("openInFinder", shell)
-        self.assertIn("MCP tool catalog", shell)
-        self.assertIn('"prompt"', payload)
-        self.assertIn('"actions"', payload)
-        self.assertIn("window.__AGENT_MEMORY_LIVE__", payload)
-        self.assertIn("first step", payload)
-        self.assertIn('"root"', payload)
-        self.assertIn(str(self.path.resolve()), payload)
-        # Second call refreshes data without requiring a rewrite of an
-        # up-to-date shell; force_shell still rewrites.
-        mtime = index.stat().st_mtime_ns
-        self.save("second step")
-        again = self.memory.write_live_html()
-        self.assertEqual(again, index)
-        self.assertIn("second step", data.read_text())
-        forced = self.memory.write_live_html(force_shell=True)
-        self.assertEqual(forced, index)
-        self.assertGreaterEqual(index.stat().st_mtime_ns, mtime)
-
-    def test_live_html_attaches_stale_files_and_keeps_goal_fresh(self) -> None:
-        self.file.write_text("v1")
-        goal = self.memory.save_user("understand the circuit")
-        finding = self.save("verified circuit check")
-        self.file.write_text("v2")
-        packet = self.memory.render_packet("circuit")
-        self.assertNotIn(f"[{goal[:8]}] [stale]", packet)
-        self.assertIn(f"[{finding[:8]}] [stale]", packet)
-        index = self.memory.write_live_html()
-        payload = (index.parent / "data.js").read_text()
-        self.assertIn('"stale_files"', payload)
-        self.assertIn("work.txt", payload)
-
-    def test_find_is_recorded_on_the_live_page(self) -> None:
-        self.save("checkout retries duplicate the write")
-        from agent_memory.tools import call_tool
-
-        call_tool(
-            self.memory,
-            "memory",
-            {"action": "find", "text": "checkout"},
-        )
-        index = self.memory.write_live_html()
-        payload = (index.parent / "data.js").read_text()
-        self.assertIn('"action": "find"', payload)
-        self.assertIn("text=checkout", payload)
-        self.assertIn("text=checkout", (index.parent / "actions.js").read_text())
-
-    def test_live_html_hides_deleted(self) -> None:
-        noise = self.save("opened file X")
-        self.save("real finding")
-        self.memory.delete(noise)
-        index = self.memory.write_live_html()
-        payload = (index.parent / "data.js").read_text()
-        self.assertNotIn(noise, payload)
-        self.assertNotIn("opened file X", payload)
-        self.assertIn("real finding", payload)
-
-
-class GraphDataTests(MemoryTestCase):
-    def test_graph_data_shape(self) -> None:
-        first = self.save("first")
-        self.save("second")
-        summary = self.memory.summarize("did both")
-
-        data = self.memory.graph_data()
-        self.assertEqual(
-            set(data), {"nodes", "edges", "kinds", "branches", "agents"}
-        )
-        self.assertEqual(
-            set(data["kinds"]),
-            {"summary", "user", "step", "delete", "open_question"},
-        )
-        by_id = {node["id"]: node for node in data["nodes"]}
-        self.assertIn(first, by_id)
-        self.assertTrue(by_id[first]["folded"])
-        self.assertEqual(by_id[summary]["kind"], "summary")
-        self.assertEqual(by_id[summary]["agent"], "agent")
-        self.assertIn(first, by_id[summary]["children"])
-        self.assertTrue(any(a["name"] == "agent" for a in data["agents"]))
-        self.assertTrue(any(branch["current"] for branch in data["branches"]))
-        self.assertTrue(any(edge["kind"] == "fold" for edge in data["edges"]))
-        # Parent edges appear once there is a visible chain outside a fold.
-        later = self.save("after summary")
-        data = self.memory.graph_data()
-        self.assertTrue(
-            any(
-                edge["kind"] == "parent" and edge["to"] == later
-                for edge in data["edges"]
-            )
-        )
-
-    def test_graph_data_hides_deleted(self) -> None:
-        noise = self.save("opened file X")
-        keeper = self.save("real finding")
-        self.memory.delete(noise)
-        data = self.memory.graph_data()
-        ids = {node["id"] for node in data["nodes"]}
-        self.assertNotIn(noise, ids)
-        self.assertIn(keeper, ids)
-        self.assertFalse(any(node["kind"] == "delete" for node in data["nodes"]))
-
-
-class AutoSaveTests(MemoryTestCase):
-    def test_auto_save_and_dedupe(self) -> None:
-        first = self.memory.auto_save("done with checkout")
-        second = self.memory.auto_save("done with checkout")
-        self.assertIsNotNone(first)
-        self.assertIsNone(second)
-        self.assertTrue(self.memory.state()[-1].payload.get("auto"))
-
+class SummarizeTests(MemoryTestCase):
     def test_summarize_folds_recent(self) -> None:
         self.memory.save("step one")
         self.memory.save("step two")
@@ -299,65 +171,36 @@ class HookTests(MemoryTestCase):
         self._env.stop()
         super().tearDown()
 
-    def test_before_submit_saves_user(self) -> None:
+    def test_before_submit_ignores_ordinary_chat_and_saves_explicit_commands(self) -> None:
         handle("beforeSubmitPrompt", {"prompt": "why double charge?"})
-        items = Memory(self.path).find(payload={"user": True}, k=1)
-        self.assertEqual(items[0].message, "why double charge?")
+        self.assertEqual(Memory(self.path).state(), [])
+
+        handle("beforeSubmitPrompt", {"prompt": "/agent_memory_goal Fix double charge"})
+        handle("beforeSubmitPrompt", {"prompt": "/agent_memory_guardrail Keep REST API unchanged"})
+        mem = Memory(self.path)
+        pkt = mem.render_packet("double charge")
+        self.assertIn("## Goal", pkt)
+        self.assertIn("Fix double charge", pkt)
+        self.assertIn("## Guardrails", pkt)
+        self.assertIn("Keep REST API unchanged", pkt)
 
     def test_before_submit_does_not_write_state_rule(self) -> None:
-        out = handle("beforeSubmitPrompt", {"prompt": "why double charge?"})
+        out = handle("beforeSubmitPrompt", {"prompt": "/agent_memory_goal fix checkout"})
         rule = self.path / ".cursor" / "rules" / "agent-memory-state.mdc"
         self.assertFalse(rule.exists())
         self.assertNotIn("additional_context", out)
         self.assertTrue(out.get("continue"))
 
-    def test_before_submit_records_full_prompt_packet(self) -> None:
-        # Install the static rule the hook reads into the packet.
-        rules = self.path / ".cursor" / "rules"
-        rules.mkdir(parents=True, exist_ok=True)
-        (rules / "agent-memory.mdc").write_text(
-            "---\nalwaysApply: true\n---\n# Agent Memory\nuse memory_save\n"
-        )
-        out = handle(
-            "beforeSubmitPrompt",
-            {"prompt": "exact goal for live html"},
-        )
-        live = self.path / ".agent_memory" / "live"
-        data_js = (live / "data.js").read_text()
-        turns = (live / "turn_prompts.json").read_text()
-        self.assertIn("exact goal for live html", turns)
-        self.assertIn("memory_save", turns)
-        self.assertIn("MEMORY INSTRUCTIONS", turns)
-        self.assertIn("ALWAYS-APPLY RULE", turns)
-        self.assertIn("MCP TOOL CATALOG", turns)
-        self.assertIn("exact goal for live html", data_js)
-        self.assertIn('"instructions"', data_js)
-        self.assertIn('"rule"', data_js)
-        self.assertIn('"mcp_tools"', data_js)
-        self.assertIn('"packet"', data_js)
-        self.assertNotIn("additional_context", out)
-
     def test_after_response_does_not_save_conversation(self) -> None:
         handle("afterAgentResponse", {"text": "fixed the webhook retry"})
         self.assertEqual(Memory(self.path).state(), [])
 
-    def test_only_first_prompt_establishes_goal(self) -> None:
-        handle("beforeSubmitPrompt", {"prompt": "hey what's up?"})
-        handle("beforeSubmitPrompt", {"prompt": "fix checkout"})
-        handle("beforeSubmitPrompt", {"prompt": "so what were we discussing?"})
-        items = Memory(self.path).state()
-        self.assertEqual([item.message for item in items], ["fix checkout"])
-        self.assertTrue(items[0].payload.get("goal"))
-
-    def test_before_submit_captures_explicit_steering_constraint(self) -> None:
-        handle("beforeSubmitPrompt", {"prompt": "fix checkout"})
-        handle("beforeSubmitPrompt", {"prompt": "Constraint: keep the public REST API compatible"})
-        mem = Memory(self.path)
-        pkt = mem.render_packet("checkout")
-        self.assertIn("## Goal", pkt)
-        self.assertIn("fix checkout", pkt)
-        self.assertIn("## Steering", pkt)
-        self.assertIn("keep the public REST API compatible", pkt)
+    def test_codex_grill_me_injects_interview_protocol(self) -> None:
+        out = handle("UserPromptSubmit", {"prompt": "/agent_memory_grill_me checkout retries"})
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("interview", ctx.lower())
+        self.assertIn('role="goal"', ctx)
+        self.assertEqual(Memory(self.path).state(), [])
 
     def test_session_start_injects_context(self) -> None:
         self.memory.save("prior work")
@@ -399,13 +242,7 @@ class HookTests(MemoryTestCase):
         done = mem.state()[-1]
         self.assertEqual(done.payload.get("agent"), "explore·abc123")
         self.assertIn("Auth lives in src/auth.ts", done.message)
-        self.assertTrue(any(n.get("agent") == "explore·abc123" for n in mem.graph_data()["nodes"]))
-
-    def test_auto_save_keeps_agents_distinct(self) -> None:
-        self.memory.auto_save("same text", agent="agent")
-        self.memory.auto_save("same text", agent="explore·x1")
-        agents = [i.payload.get("agent") for i in self.memory.state()]
-        self.assertEqual(agents[-2:], ["agent", "explore·x1"])
+        self.assertIn("@explore·abc123", mem.graph())
 
 
 class InstallTests(MemoryTestCase):
@@ -454,7 +291,6 @@ class InstallTests(MemoryTestCase):
         for event in (
             "sessionStart",
             "beforeSubmitPrompt",
-            "afterAgentResponse",
             "subagentStart",
             "subagentStop",
         ):
@@ -466,10 +302,13 @@ class InstallTests(MemoryTestCase):
         self.assertTrue(written["rule"].exists())
         self.assertIn("memory_save", written["rule"].read_text())
         self.assertTrue(written["skill"].exists())
+        self.assertTrue((written["commands"] / "agent_memory_goal.md").is_file())
+        self.assertTrue((written["commands"] / "agent_memory_guardrail.md").is_file())
+        self.assertTrue((written["commands"] / "agent_memory_save.md").is_file())
+        self.assertTrue((written["commands"] / "agent_memory_grill_me.md").is_file())
         self.assertTrue(written["sdk_guide"].exists())
         guide = written["sdk_guide"].read_text()
         self.assertIn('setting_sources=["project"]', guide)
-        self.assertIn("settingSources", guide)
         self.assertNotIn("state", written)
         self.assertTrue((self.path / ".gitignore").exists())
         self.assertIn(".agent_memory/", (self.path / ".gitignore").read_text())
@@ -585,7 +424,6 @@ class InstallTests(MemoryTestCase):
         for event in (
             "sessionStart",
             "beforeSubmitPrompt",
-            "afterAgentResponse",
             "subagentStart",
             "subagentStop",
         ):
@@ -603,17 +441,12 @@ class SkillTests(MemoryTestCase):
     TOOLS = (
         "memory_save",
         "memory_summarize",
-        "memory_open_questions",
         "memory_delete",
         "memory_find",
         "memory_history",
-        "memory_state",
         "memory_branch",
         "memory_inspect",
         "memory_inspect_done",
-        "memory_goal_create",
-        "memory_goal_list",
-        "memory_goal_use",
     )
 
     def test_install_writes_skill_with_references(self) -> None:

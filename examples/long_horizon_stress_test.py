@@ -30,8 +30,10 @@ def run_stress_test(root: Path) -> dict:
     worker_file.write_text("MAX_TEMP = 28.0\n")
 
     m0 = Memory(root)
-    m0.save_user(
-        "Maintain the exact thermal load law across all hardware batches and policy revisions.\n"
+    m0.set_goal(
+        "Maintain the exact thermal load law across all hardware batches and policy revisions."
+    )
+    m0.add_guardrail(
         "Preserve all historical evidence cases and boundary conditions."
     )
     m0._catalog.close()
@@ -81,16 +83,18 @@ def run_stress_test(root: Path) -> dict:
             note_text = "Session 12: Cryo-cooling sub-18C mode tested at 14.0 C -> load 3.25 when cryo_cooling is True."
             mem.save(note_text, agent=f"agent-s{session}")
         elif session == 13:
-            event_kind = "open_question_added"
-            note_text = "Session 13: Does extreme cryo (< 10 C) derate to 1.5 or stay at 3.25?"
-            q_id = mem.open_question(note_text, agent=f"agent-s{session}")
-            assert len(mem.open_questions()) == 1
+            event_kind = "open_blocker_recorded"
+            note_text = (
+                "Session 13: Cryo characterization paused.\n"
+                "Open: Does extreme cryo (< 10 C) derate to 1.5 or stay at 3.25?"
+            )
+            q_id = mem.save(note_text, agent=f"agent-s{session}", payload={"handoff": True})
+            assert "Open:" in mem.render_packet()
         elif session == 14:
-            event_kind = "open_question_resolved"
-            note_text = "Session 14: Measured cryo load at 8.0 C -> 3.25. Closed deep-cryo question."
-            mem.close_questions([q_id])
-            mem.save(note_text, agent=f"agent-s{session}")
-            assert len(mem.open_questions()) == 0
+            event_kind = "open_blocker_resolved"
+            note_text = "Session 14: Measured cryo load at 8.0 C -> 3.25. Deep-cryo question resolved."
+            mem.save(note_text, agent=f"agent-s{session}", payload={"handoff": True})
+            assert "Open:" not in mem.render_packet()
             events["session_14_question_closed"] = True
         elif session == 15:
             event_kind = "pre_experiment_checkpoint"

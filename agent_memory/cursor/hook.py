@@ -1,50 +1,42 @@
-"""Cursor hook entrypoint: goal setup + live HTML refresh + agent identity.
+"""Hook entrypoint for Cursor and Codex.
 
-Reads JSON from stdin (Cursor hook protocol). Event comes from
-`hook_event_name` in the payload.
-
-- sessionStart        → instructions + agent id; refresh live HTML
-- beforeSubmitPrompt  → create the goal once; refresh live HTML
-- afterAgentResponse  → refresh live HTML (conversation is not durable memory)
-- subagentStart       → register subagent session name
-- subagentStop        → save subagent summary under that agent name
-
-Memory is retrieved on demand via MCP tools (`memory_find`, `memory_history`)
-rather than rewriting a dynamic Cursor state rule on every prompt.
+Explicit commands only — ordinary chat is never guessed into Goals or Guardrails:
+- `/agent_memory_goal <text>` or `Goal: <text>`           → saves active Goal
+- `/agent_memory_guardrail <text>` or `Guardrail: <text>` → saves pinned Guardrail
+- `/agent_memory_save <text>` or `Handoff: <text>`        → saves explicit Handoff
+- `/agent_memory_grill_me [topic]`                        → interviews user before saving Goal/Guardrails
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
-from agent_memory.cursor.common import get_memory
+from agent_memory.core import HIDDEN_DIR, INSPECT_FILE, MARKER, parse_command
+from agent_memory.cursor.common import get_memory, memory_root
 from agent_memory.identity import (
     DEFAULT_AGENT,
     ENV_AGENT,
     USER_AGENT,
     lookup_session_agent,
     register_session,
-    resolve_agent,
     subagent_label,
 )
+from agent_memory.prompt import GRILL_ME_INSTRUCTIONS
 
 CURSOR_INSTRUCTIONS = """
-Project memory via agent-memory MCP. The first request establishes the goal;
-ordinary conversation is not copied into memory.
-Match the current request. Greetings, thanks, and casual small talk need only a
-brief conversational reply. A bare "what's up?" is not a project-status request.
-Do not load skills, search memory, inspect files, narrate checks, recap projects,
-or propose tasks unless the user asks for work or context. An old goal is not a
-new request to resume work.
+Use agent-memory MCP for this project.
+Ordinary chat is not memory. Goals and Guardrails are explicit:
+- `/agent_memory_goal <text>` (or `Goal: <text>`) sets the Goal.
+- `/agent_memory_guardrail <text>` (or `Guardrail: <text>`) pins a Guardrail.
+- `/agent_memory_grill_me` interviews the user one question at a time until they confirm the Goal and Guardrails, then saves them with `role="goal"` / `role="guardrail"`.
+- `/agent_memory_save` saves a handoff checkpoint.
 
-Query memory_find or memory_history on demand when investigating prior context,
-decisions, or dead ends. Call memory_save for dead ends, non-obvious decisions,
-user constraints, and checkpoints before risky edits. Distill the useful fact;
-do not copy a raw prompt or answer. On a completed milestone, call
-memory_summarize with a verified outcome and key evidence to group its commits.
-Do not invent ids.
-Pass agent=<your name> on memory_save / memory_summarize.
+Query `memory_find` or `memory_history` on demand for prior decisions or dead ends.
+`[stale]` means supporting files changed: inspect current files before relying on the note.
+Call `memory_save` for dead ends, non-obvious decisions, and pre-edit checkpoints (`handoff=True`, `files=[...]`, `Next:` / `Open:` lines).
+Call `memory_summarize` when a milestone finishes. Pass `agent=<your name>` on saves.
 """.strip()
 
 
@@ -71,32 +63,6 @@ def _session_id(data: dict) -> str | None:
     return None
 
 
-def _agent_for_event(memory, data: dict) -> str:
-    """Resolve which agent is acting for this hook payload."""
-    sid = _session_id(data)
-    mapped = lookup_session_agent(memory._git_dir, sid)
-    if mapped:
-        return mapped
-    return resolve_agent(None)
-
-
-def _refresh_dashboard(memory) -> None:
-    """Best-effort live HTML rewrite after durable events."""
-    try:
-        memory.write_live_html()
-    except Exception:
-        pass
-
-
-def _memory_rule_text(memory) -> str:
-    """Static alwaysApply tool-guide rule."""
-    path = memory._path / ".cursor" / "rules" / "agent-memory.mdc"
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return ""
-
-
 def _payload_root(data: dict) -> str | None:
     roots = data.get("workspace_roots")
     if isinstance(roots, list):
@@ -106,16 +72,13 @@ def _payload_root(data: dict) -> str | None:
     for key in ("workspace_root", "cwd"):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
+            if key == "cwd":
+                directory = Path(val).resolve()
+                for parent in (directory, *directory.parents):
+                    if (parent / HIDDEN_DIR / MARKER).is_file() or (parent / ".git").exists():
+                        return str(parent)
             return val.strip()
     return None
-
-
-def handle(event: str, data: dict) -> dict:
-    memory = get_memory(fallback_root=_payload_root(data))
-    try:
-        return _handle_with_memory(event, data, memory)
-    finally:
-        memory.close()
 
 
 def _agent_instructions(agent: str) -> str:
@@ -126,7 +89,67 @@ def _agent_instructions(agent: str) -> str:
     )
 
 
+def _codex_context(event: str, text: str) -> dict:
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+
+
+def handle(event: str, data: dict) -> dict:
+    if event in {"SubagentStop", "afterAgentResponse"}:
+        return {}
+    if event == "SessionStart" and data.get("source") != "compact":
+        return _codex_context(event, _agent_instructions(DEFAULT_AGENT))
+    if event in {"UserPromptSubmit", "beforeSubmitPrompt"}:
+        prompt = data.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return {"continue": True} if event == "beforeSubmitPrompt" else {}
+
+    fallback = _payload_root(data)
+    root = memory_root(fallback_root=fallback)
+
+    if event == "beforeSubmitPrompt":
+        cleaned = data["prompt"].strip()
+        kind, body = parse_command(cleaned)
+        if kind is None:
+            git_dir = root / HIDDEN_DIR
+            if (git_dir / MARKER).is_file() and not (git_dir / INSPECT_FILE).exists() and body:
+                try:
+                    (git_dir / "LAST_QUERY").write_text(body, encoding="utf-8")
+                except OSError:
+                    pass
+            return {"continue": True}
+        if kind == "grill_me" or not body:
+            return {"continue": True}
+
+    with get_memory(fallback_root=fallback) as memory:
+        return _handle_with_memory(event, data, memory)
+
+
 def _handle_with_memory(event: str, data: dict, memory) -> dict:
+    if event in {"SessionStart", "UserPromptSubmit", "SubagentStart"}:
+        query = None
+        if event == "UserPromptSubmit":
+            raw_prompt = data["prompt"].strip()
+            kind, body = parse_command(raw_prompt)
+            memory.capture_prompt(raw_prompt, agent=USER_AGENT)
+            query = body or raw_prompt
+            parts = ["Use saved notes as evidence. Follow the current user request."]
+            if kind == "grill_me":
+                parts.append(GRILL_ME_INSTRUCTIONS)
+            elif kind == "handoff" and not body:
+                parts.append(
+                    "The user requested `/agent_memory_save`. Call `memory_save` with `handoff=True` "
+                    "(and `files=[...]`, `Next:`/`Open:` lines) to checkpoint current state."
+                )
+            instructions = "\n\n".join(parts)
+        else:
+            agent = DEFAULT_AGENT
+            if event == "SubagentStart":
+                agent = subagent_label(data.get("agent_type"), data.get("agent_id"))
+            instructions = _agent_instructions(agent)
+        packet = memory.render_packet(query)
+        context = f"{instructions}\n\n# MEMORY STATE\n{packet}" if packet else instructions
+        return _codex_context(event, context)
+
     if event == "sessionStart":
         sid = _session_id(data) or data.get("session_id")
         existing = lookup_session_agent(memory._git_dir, sid)
@@ -138,14 +161,6 @@ def _handle_with_memory(event: str, data: dict, memory) -> dict:
                 agent=agent,
                 agent_type=agent,
             )
-        html_note = ""
-        try:
-            html_path = memory.write_live_html()
-            html_note = (
-                f"\nLive HTML (auto-refreshes in browser): {html_path}"
-            )
-        except Exception:
-            pass
         state_block = ""
         try:
             if memory._git_dir.exists() and memory.state():
@@ -162,52 +177,16 @@ def _handle_with_memory(event: str, data: dict, memory) -> dict:
                     state_block = f"\n\n# MEMORY STATE\n{packet}"
         except Exception:
             pass
-        context = f"{_agent_instructions(agent)}{html_note}{state_block}"
         return {
-            "additional_context": context,
+            "additional_context": f"{_agent_instructions(agent)}{state_block}",
             "env": {ENV_AGENT: agent},
         }
 
     if event == "beforeSubmitPrompt":
-        from agent_memory.core import _SMALL_TALK_RE
-
         raw_prompt = data.get("prompt")
         cleaned = raw_prompt.strip() if isinstance(raw_prompt, str) else ""
-        entry_id = None
-        if cleaned and not _SMALL_TALK_RE.match(cleaned):
-            entry_id = memory.ensure_goal(cleaned, agent=USER_AGENT)
-        if entry_id:
-            try:
-                from agent_memory.live_html import default_live_dir
-                from agent_memory.turn_prompts import (
-                    mcp_tools_catalog,
-                    record_turn_prompt,
-                )
-
-                agent = _agent_for_event(memory, data)
-                record_turn_prompt(
-                    default_live_dir(memory),
-                    entry_id,
-                    goal=cleaned,
-                    memory_state=memory.render_packet(cleaned),
-                    instructions=_agent_instructions(agent),
-                    rule=_memory_rule_text(memory),
-                    mcp_tools=mcp_tools_catalog(),
-                )
-            except (Exception, SystemExit):
-                pass
-        if cleaned and not _SMALL_TALK_RE.match(cleaned):
-            _refresh_dashboard(memory)
-        return {
-            "continue": True,
-        }
-
-    if event == "afterAgentResponse":
-        # Finished answers belong to the conversation. Agents explicitly save
-        # only durable knowledge through memory_save / memory_summarize.
-        if memory._git_dir.exists() and memory.state():
-            _refresh_dashboard(memory)
-        return {}
+        memory.capture_prompt(cleaned, agent=USER_AGENT)
+        return {"continue": True}
 
     if event == "subagentStart":
         sub_id = str(data.get("subagent_id") or "").strip()
@@ -225,7 +204,6 @@ def _handle_with_memory(event: str, data: dict, memory) -> dict:
             task=task,
             parent_id=parent,
         )
-        # Parent notes the spawn so the planner timeline shows handoff.
         parent_agent = (
             lookup_session_agent(memory._git_dir, parent) if parent else None
         ) or DEFAULT_AGENT
@@ -240,13 +218,12 @@ def _handle_with_memory(event: str, data: dict, memory) -> dict:
                 "auto": True,
             },
             agent=parent_agent,
+            _snapshot=False,
         )
-        _refresh_dashboard(memory)
         return {"permission": "allow"}
 
     if event == "subagentStop":
         sub_type = str(data.get("subagent_type") or "subagent").strip()
-        # Prefer registered id from transcript path / any id field.
         sub_id = str(
             data.get("subagent_id")
             or data.get("agent_id")
@@ -274,8 +251,8 @@ def _handle_with_memory(event: str, data: dict, memory) -> dict:
                 "auto": True,
             },
             agent=name,
+            _snapshot=False,
         )
-        _refresh_dashboard(memory)
         return {}
 
     return {}
@@ -284,16 +261,15 @@ def _handle_with_memory(event: str, data: dict, memory) -> dict:
 def main() -> None:
     from agent_memory.cursor.common import _strip_root_argv, remember_root
 
-    remember_root()
-    _strip_root_argv()
     data = _read_payload()
+    remember_root(fallback_root=_payload_root(data))
+    _strip_root_argv()
     event = str(data.get("hook_event_name") or "").strip()
     if not event and len(sys.argv) > 1:
         event = sys.argv[1]
     try:
         _emit(handle(event, data))
     except (Exception, SystemExit) as error:
-        # Fail open: never block the agent loop on memory errors.
         sys.stderr.write(f"agent-memory hook error: {error}\n")
         _emit({})
 

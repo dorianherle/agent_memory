@@ -1,5 +1,6 @@
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from agent_memory.catalog import Catalog, content_hash
 from agent_memory.providers.base import EmbeddingProvider, load_provider
 
 WAIT_SECONDS = 600
+_QUERY_MEM_CAP = 256
 
 
 class Search:
@@ -27,9 +29,9 @@ class Search:
         self.query_fingerprint = f"{base}:query:v1:{query_config}"
         self.ann = HnswIndex(git_dir, self.document_fingerprint)
         self._vector_count = -1
-        # Memory count last confirmed fully embedded. Read from SQLite, so
-        # saves made by other processes are detected too.
         self._embedded_memories = -1
+        self._query_cache: OrderedDict[str, numpy.ndarray] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
     def queue_document(self, digest: str, text: str) -> None:
         if self.catalog.embedding(
@@ -44,20 +46,19 @@ class Search:
             )
 
     def _embed_claimed(self, claimed: list[tuple[str, str]]) -> None:
-        # Renew the job lease during long provider calls so another process
-        # does not reclaim the batch and embed the same documents again.
         stop = threading.Event()
+        keeper: threading.Thread | None = None
+        if len(claimed) > 16:
+            def renew() -> None:
+                while not stop.wait(30):
+                    self.catalog.renew_embeddings(
+                        self.document_fingerprint,
+                        "document",
+                        claimed,
+                    )
 
-        def renew() -> None:
-            while not stop.wait(30):
-                self.catalog.renew_embeddings(
-                    self.document_fingerprint,
-                    "document",
-                    claimed,
-                )
-
-        keeper = threading.Thread(target=renew, daemon=True)
-        keeper.start()
+            keeper = threading.Thread(target=renew, daemon=True)
+            keeper.start()
         try:
             vectors = self.provider.embed_documents(
                 [text for _, text in claimed]
@@ -83,8 +84,9 @@ class Search:
             )
             raise
         finally:
-            stop.set()
-            keeper.join()
+            if keeper is not None:
+                stop.set()
+                keeper.join()
 
     def update(self) -> int:
         computed = 0
@@ -114,8 +116,6 @@ class Search:
                         "timed out waiting for document embeddings"
                     )
                 else:
-                    # Another process owns the jobs; wait, then retry the
-                    # claim so a crashed owner's stale lease gets taken over.
                     time.sleep(0.05)
         self._update_ann()
         return computed
@@ -135,8 +135,21 @@ class Search:
             )
             self._vector_count = count
 
+    def _remember_query_vec(self, digest: str, vector: numpy.ndarray) -> None:
+        with self._cache_lock:
+            self._query_cache[digest] = vector
+            self._query_cache.move_to_end(digest)
+            while len(self._query_cache) > _QUERY_MEM_CAP:
+                self._query_cache.popitem(last=False)
+
     def _query_vector(self, query: str) -> numpy.ndarray:
         digest = content_hash(query)
+        with self._cache_lock:
+            hit = self._query_cache.get(digest)
+            if hit is not None:
+                self._query_cache.move_to_end(digest)
+                return hit
+
         deadline = time.monotonic() + WAIT_SECONDS
         while True:
             cached = self.catalog.embedding(
@@ -145,6 +158,7 @@ class Search:
                 digest,
             )
             if cached is not None:
+                self._remember_query_vec(digest, cached)
                 return cached
             claimed = self.catalog.claim_embeddings(
                 self.query_fingerprint,
@@ -177,7 +191,7 @@ class Search:
         for start in range(0, len(candidate_ids), 400):
             rows.extend(
                 self.catalog.select(
-                    ids=candidate_ids[start:start + 400],
+                    ids=candidate_ids[start : start + 400],
                     **filters,
                 )
             )
@@ -198,13 +212,26 @@ class Search:
         dedupe: bool,
         recency_weight: float,
         include_historical: bool,
+        exclude_transcript: bool = False,
+        keep_directives: bool = False,
+        exclude_covered: bool = False,
+        exclude_ids: list[str] | set[str] | None = None,
     ) -> list[tuple[object, float]]:
         self.update()
         query_vector = self._query_vector(query)
         total = max(1, self._vector_count)
         pool = min(total, max(50, k * 10))
         fts_hits = (
-            self.catalog.fts(query, max(50, k * 10), branch=branch)
+            self.catalog.fts(
+                query,
+                max(50, k * 10),
+                branch=branch,
+                include_historical=include_historical,
+                exclude_transcript=exclude_transcript,
+                keep_directives=keep_directives,
+                exclude_covered=exclude_covered,
+                exclude_ids=exclude_ids,
+            )
             if hybrid
             else []
         )
@@ -212,6 +239,7 @@ class Search:
             doc_id: rank for rank, (doc_id, _) in enumerate(fts_hits, 1)
         }
         lexical = dict(fts_hits)
+        ann_scores: dict[str, float] = {}
 
         filtered = any([
             ids is not None,
@@ -229,34 +257,46 @@ class Search:
                 since=since,
                 until=until,
                 include_historical=include_historical,
+                exclude_transcript=exclude_transcript,
+                keep_directives=keep_directives,
+                exclude_covered=exclude_covered,
+                exclude_ids=exclude_ids,
             )
         else:
             rows = []
+            checked_hashes: set[str] = set()
+            candidate_ids: dict[str, None] = {}
             while True:
-                hashes = self.ann.search(query_vector, pool)
-                content_ids = self.catalog.memory_ids_for_content(hashes)
-                candidate_ids = [
-                    item_id
-                    for digest in hashes
-                    for item_id in content_ids.get(digest, [])
-                ]
-                candidate_ids.extend(lexical)
+                ann_batch = self.ann.search(query_vector, pool)
+                ann_scores.update(ann_batch)
+                new_hashes = [h for h in ann_batch if h not in checked_hashes]
+                if new_hashes:
+                    checked_hashes.update(new_hashes)
+                    content_ids = self.catalog.memory_ids_for_content(new_hashes)
+                    for digest in new_hashes:
+                        for item_id in content_ids.get(digest, []):
+                            candidate_ids[item_id] = None
+                for lex_id in lexical:
+                    candidate_ids[lex_id] = None
                 if not candidate_ids:
                     return []
                 rows = self._select_candidates(
-                    list(dict.fromkeys(candidate_ids)),
+                    list(candidate_ids),
                     branch=branch,
                     text=None,
                     payload=None,
                     since=None,
                     until=None,
                     include_historical=include_historical,
+                    exclude_transcript=exclude_transcript,
+                    keep_directives=keep_directives,
+                    exclude_covered=exclude_covered,
+                    exclude_ids=exclude_ids,
                 )
-                # Branch scoping can discard candidates, so keep widening the
-                # pool until enough survive or every vector was considered.
                 usable = (
                     len({row["content_hash"] for row in rows})
-                    if dedupe else len(rows)
+                    if dedupe
+                    else len(rows)
                 )
                 if usable >= k or pool >= total:
                     break
@@ -272,20 +312,33 @@ class Search:
         else:
             eligible = rows
 
-        hashes = [row["content_hash"] for row in eligible]
-        vectors = self.catalog.document_vectors(
-            self.document_fingerprint,
-            hashes,
-        )
         if not eligible:
             return []
+        missing_hashes = list(
+            dict.fromkeys(
+                row["content_hash"]
+                for row in eligible
+                if row["content_hash"] not in ann_scores
+            )
+        )
+        fallback_vectors = (
+            self.catalog.document_vectors(
+                self.document_fingerprint,
+                missing_hashes,
+            )
+            if missing_hashes
+            else {}
+        )
         times = [row["committed_us"] for row in eligible]
         oldest, newest = min(times), max(times)
         span = max(1, newest - oldest)
         scored = []
         for row in eligible:
-            vector = vectors.get(row["content_hash"])
-            semantic = float(vector @ query_vector) if vector is not None else 0.0
+            chash = row["content_hash"]
+            semantic = ann_scores.get(chash)
+            if semantic is None:
+                vec = fallback_vectors.get(chash)
+                semantic = float(vec @ query_vector) if vec is not None else 0.0
             rank = lexical_rank.get(row["id"])
             lexical_score = (61.0 / (60.0 + rank)) if rank is not None else 0.0
             recency = (row["committed_us"] - oldest) / span

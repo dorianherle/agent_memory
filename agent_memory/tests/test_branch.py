@@ -26,7 +26,7 @@ class TestBranch(MemoryTestCase):
         found = self.memory.find(text=summary, branch=None)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].message, summary)
-        self.assertNotIn(summary, self.memory.render_state())
+        self.assertNotIn(summary, self.memory.render_packet())
         self.assertEqual(self.file.read_text(), "initial")
 
     def test_base_id_name_and_return_value(self):

@@ -1,4 +1,4 @@
-"""Install Cursor MCP + hooks into a project so teammates get memory."""
+"""Install Cursor MCP + hooks + slash commands into a project."""
 
 from __future__ import annotations
 
@@ -14,101 +14,96 @@ SDK_GUIDE_NAME = "agent-memory-sdk.md"
 SKILL_NAME = "agent-memory"
 SKILL_SOURCE = Path(__file__).resolve().parent / "skill"
 CREDENTIALS_NAME = "credentials.env"
-GITIGNORE_LINES = (
-    ".agent_memory/",
-)
+GITIGNORE_LINES = (".agent_memory/",)
 
 PROVIDER_GEMINI = "agent_memory.providers.gemini:GeminiProvider"
 
 HOOK_EVENTS = (
     "sessionStart",
     "beforeSubmitPrompt",
-    "afterAgentResponse",
     "subagentStart",
     "subagentStop",
 )
 
+CURSOR_COMMANDS: dict[str, str] = {
+    "agent_memory_goal.md": (
+        "Set the active project Goal in Agent Memory.\n\n"
+        "If the user provided goal text after `/agent_memory_goal`, confirm that the hook saved it "
+        "(or call `memory_save(text=..., role=\"goal\")` if not yet saved) and proceed.\n"
+        "If no text was provided, ask the user for the one-sentence Goal before saving.\n"
+    ),
+    "agent_memory_guardrail.md": (
+        "Add a pinned Guardrail in Agent Memory that survives summaries.\n\n"
+        "If the user provided guardrail text after `/agent_memory_guardrail`, confirm that the hook saved it "
+        "(or call `memory_save(text=..., role=\"guardrail\")` if not yet saved).\n"
+        "If no text was provided, ask what constraint must stay true.\n"
+    ),
+    "agent_memory_save.md": (
+        "Save an explicit handoff checkpoint to Agent Memory.\n\n"
+        "Call `memory_save(..., handoff=True, files=[...])` with a concise <=100-char headline on line 1, "
+        "followed by `Decision:`, `Rejected:`, `Next:`, and any `Open:` blockers.\n"
+    ),
+    "agent_memory_grill_me.md": (
+        "Align on the Goal and Guardrails before writing code.\n\n"
+        "Interview the user ONE concise question at a time covering:\n"
+        "1. Exact Goal & acceptance check\n"
+        "2. Non-goals / out-of-scope boundaries\n"
+        "3. Hard Guardrails / invariants that must stay true\n\n"
+        "Do NOT edit files or save memory during the interview. Once aligned, present the "
+        "proposed `Goal` and `Guardrails` clearly and ask for confirmation. ONLY after the user "
+        "confirms, call `memory_save(..., role=\"goal\")` and `memory_save(..., role=\"guardrail\")`.\n"
+    ),
+}
+
 RULE_BODY = """---
-description: Long-term agent memory (on-demand MCP + shadow-git snapshots)
+description: Git-backed agent memory (explicit goals/guardrails + shadow-git snapshots)
 alwaysApply: true
 ---
 
 # Agent Memory
 
-Match the current request. Greetings, thanks, and casual small talk need only a
-brief conversational reply. A bare "what's up?" is not a project-status request.
-Do not load skills, search memory, inspect files, narrate checks, recap projects,
-or propose tasks unless the user asks for work or context. An old goal is not a
-new request to resume work.
+Ordinary chat is not memory. Reply normally to casual messages without searching memory or recapping old tasks.
 
-The first request establishes the goal. Ordinary conversation is not memory.
-Query `memory_find` or `memory_history` on demand when investigating prior context,
-decisions, or dead ends. Use `memory_save` for dead ends, non-obvious decisions,
-user constraints, and checkpoints before risky edits; never copy raw prompts or
-answers. Do not invent ids. Pass `agent` on save/summarize.
+Goals and Guardrails are explicit:
+- `/agent_memory_goal <text>` (or `Goal: <text>`) sets the active Goal.
+- `/agent_memory_guardrail <text>` (or `Guardrail: <text>`) pins a Guardrail across summaries.
+- `/agent_memory_grill_me` interviews the user one question at a time until they confirm the Goal and Guardrails, then saves them (`role="goal"`, `role="guardrail"`).
+- `/agent_memory_save` saves a handoff checkpoint.
 
-- `memory_find` — headlines; `full=True` or `ids=` for bodies
-- `memory_save` / `memory_summarize` / `memory_delete` / `memory_open_questions`
-- `memory_history` — work notes, not the chat transcript
-- `memory_branch` / `memory_inspect` / `memory_inspect_done` — restore a snapshot
-- Live: `.agent_memory/live/index.html`
+Tools:
+- `memory_find` — headlines; `full=True` or `ids=[...]` for uncut bodies
+- `memory_save` — save dead ends, decisions, checkpoints (`handoff=True`, `files=[...]`, `Next:`/`Open:`)
+- `memory_summarize` — fold finished steps behind one summary while keeping Goal & Guardrails pinned
+- `memory_history` / `memory_delete`
+- `memory_inspect` / `memory_inspect_done` / `memory_branch` — restore a code snapshot
 """
 
 SDK_GUIDE_BODY = """# Agent Memory + Cursor SDK
 
-`agent-memory cursor install` already wrote the project files this needs:
+`agent-memory cursor install` wrote:
 
 - `.cursor/mcp.json` — `agent-memory` MCP server
-- `.cursor/hooks.json` — goal setup and state refresh (loaded from this project `cwd`)
+- `.cursor/hooks.json` — explicit command capture and subagent handoffs
+- `.cursor/commands/agent_memory_*.md` — `/agent_memory_goal`, `/agent_memory_guardrail`, `/agent_memory_save`, `/agent_memory_grill_me`
 
-## Local SDK (required opt-in for MCP)
-
-Local Cursor SDK agents **do not** load `.cursor/mcp.json` by default.
-Pass project settings so `memory_*` tools appear:
-
-### Python
+## Local SDK (opt-in for MCP)
 
 ```python
 from dotenv import load_dotenv
 from cursor_sdk import Agent, LocalAgentOptions
 
-load_dotenv()  # CURSOR_API_KEY
+load_dotenv()
 
 with Agent.create(
     model="composer-2.5",
     local=LocalAgentOptions(
-        cwd=".",  # this project (has .cursor/mcp.json)
-        setting_sources=["project"],  # ← loads agent-memory MCP
+        cwd=".",
+        setting_sources=["project"],
     ),
 ) as agent:
-    result = agent.send("What do we already know?").wait()
+    result = agent.send("Goal: Fix duplicate checkout writes").wait()
     print(result.result)
 ```
-
-### TypeScript
-
-```ts
-import { Agent } from "@cursor/sdk";
-
-const agent = Agent.create({
-  model: { id: "composer-2.5" },
-  local: {
-    cwd: process.cwd(),
-    settingSources: ["project"], // ← loads agent-memory MCP
-  },
-});
-```
-
-## What you get
-
-| Piece | How it activates |
-|-------|------------------|
-| MCP `memory_*` tools (including mid-turn `memory_save`) | `setting_sources=["project"]` / `settingSources: ["project"]` |
-| Hooks create the first goal and refresh state | automatic when `cwd` is this project (no settingSources needed) |
-
-Inline `mcp_servers` / `mcpServers` also works if you prefer not to use ambient project settings.
-
-Cloud SDK agents load project MCP/hooks from the repo differently — see Cursor SDK docs.
 """
 
 
@@ -117,29 +112,19 @@ class GeminiSetupError(ValueError):
 
 
 def sdk_next_steps_lines() -> list[str]:
-    """Lines printed after install so SDK users do not miss setting_sources."""
     return [
         "Next (Cursor IDE):",
         "  Reload MCP in Cursor Settings → Tools & MCP",
-        "  Start an Agent chat — hooks set the goal; use memory_* tools for durable notes",
-        "  Isolated jobs: memory_goal_create, then cwd=workspace (or pass goal=)",
+        "  Commands ready: /agent_memory_goal, /agent_memory_guardrail, /agent_memory_save, /agent_memory_grill_me",
         f"  Skill installed: .cursor/skills/{SKILL_NAME}/SKILL.md",
         "",
         "Next (Cursor SDK — local, no wrap):",
-        "  Local agents ignore .cursor/mcp.json unless you opt in:",
-        '    Python: LocalAgentOptions(cwd=".", setting_sources=["project"])',
-        '    TypeScript: local: { cwd: ".", settingSources: ["project"] }',
+        '  Python: LocalAgentOptions(cwd=".", setting_sources=["project"])',
         f"  Full recipe: .cursor/{SDK_GUIDE_NAME}",
-        "  Hooks still load automatically from this project's .cursor/hooks.json",
     ]
 
 
 def write_skill(root: str | Path) -> Path:
-    """Copy the packaged agent-memory skill into the project's skills dir.
-
-    The skill teaches retrieval judgment and snapshot safety, which the
-    alwaysApply rule is too small to carry. Returns its ``SKILL.md``.
-    """
     target = Path(root).resolve() / ".cursor" / "skills" / SKILL_NAME
     target.mkdir(parents=True, exist_ok=True)
     for source in sorted(SKILL_SOURCE.glob("*.md")):
@@ -147,6 +132,14 @@ def write_skill(root: str | Path) -> Path:
             source.read_text(encoding="utf-8"), encoding="utf-8"
         )
     return target / "SKILL.md"
+
+
+def write_commands(root: str | Path) -> Path:
+    target = Path(root).resolve() / ".cursor" / "commands"
+    target.mkdir(parents=True, exist_ok=True)
+    for filename, body in CURSOR_COMMANDS.items():
+        (target / filename).write_text(body, encoding="utf-8")
+    return target
 
 
 def _read_json(path: Path, default):
@@ -179,7 +172,6 @@ def _hook_command(python: str, root: Path | None = None) -> str:
 
 
 def user_mcp_collision(user_mcp: Path | None = None) -> str | None:
-    """Warn when ~/.cursor/mcp.json shadows this repo's agent-memory server."""
     path = user_mcp if user_mcp is not None else Path.home() / ".cursor" / "mcp.json"
     if not path.is_file():
         return None
@@ -204,7 +196,6 @@ def credentials_path(root: Path) -> Path:
 
 
 def write_credentials(path: Path, values: dict[str, str]) -> None:
-    """Write KEY=value lines. Mode 0600 when the OS allows."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{key}={value}" for key, value in values.items() if value]
     path.write_text("\n".join(lines) + ("\n" if lines else ""))
@@ -228,16 +219,10 @@ def _parse_env_file(path: Path) -> dict[str, str]:
 
 
 def load_credentials(root: Path) -> dict[str, str]:
-    """Load ``.agent_memory/credentials.env`` into a dict (does not mutate os.environ)."""
     return _parse_env_file(credentials_path(root))
 
 
 def apply_credentials_env(root: Path) -> dict[str, str]:
-    """Load credentials into ``os.environ`` for keys that are not already set.
-
-    Prefers ``.agent_memory/credentials.env``. If ``GEMINI_API_KEY`` is still
-    unset, falls back to the project ``.env`` (same sources as install).
-    """
     loaded = dict(load_credentials(root))
     for key, value in loaded.items():
         if value and not os.environ.get(key):
@@ -251,7 +236,6 @@ def apply_credentials_env(root: Path) -> dict[str, str]:
 
 
 def load_dotenv_key(root: Path, name: str = "GEMINI_API_KEY") -> str | None:
-    """Read a single key from project ``.env`` if present (no overwrite of os.environ)."""
     raw = _parse_env_file(Path(root).resolve() / ".env").get(name, "")
     return raw.strip("'").strip('"') or None
 
@@ -268,7 +252,6 @@ def _find_gemini_key(
     *,
     api_key: str | None = None,
 ) -> tuple[str | None, str | None]:
-    """Return ``(key, source)`` from flag, env, credentials, or project ``.env``."""
     if api_key and api_key.strip():
         return api_key.strip(), "flag"
     env = (os.getenv("GEMINI_API_KEY") or "").strip()
@@ -284,7 +267,6 @@ def _find_gemini_key(
 
 
 def _prompt_gemini_choice(root: Path, existing: str | None, source: str | None) -> dict[str, str]:
-    """Always ask: configure Gemini or explicitly skip. Never silent."""
     print()
     print("=== Gemini embeddings (required choice) ===")
     print("Semantic memory_find(query=...) needs a Gemini API key.")
@@ -323,25 +305,15 @@ def resolve_gemini(
     skip_gemini: bool = False,
     interactive: bool = False,
 ) -> dict[str, str]:
-    """Resolve Gemini env — never silently omit the decision.
-
-    - ``skip_gemini``: explicit off
-    - interactive TTY: always prompt (configure vs skip)
-    - non-interactive: need flag/env/.env/credentials, else raise
-    """
     if skip_gemini:
         return {}
-
     existing, source = _find_gemini_key(root, api_key=api_key)
-
     if interactive and sys.stdin.isatty():
         return _prompt_gemini_choice(root, existing, source)
-
     if existing:
         if source and source != "flag":
             print(f"Using GEMINI_API_KEY from {source}.")
         return gemini_env(existing)
-
     raise GeminiSetupError(
         "Gemini setup is required (no silent skip).\n"
         "  agent-memory cursor install --gemini-api-key \"$GEMINI_API_KEY\"\n"
@@ -352,7 +324,6 @@ def resolve_gemini(
 
 
 def ensure_gitignore(root: Path) -> Path | None:
-    """Ignore the memory store + live state surfaces (not committed)."""
     gitignore = Path(root) / ".gitignore"
     text = gitignore.read_text() if gitignore.exists() else ""
     existing = {entry.strip() for entry in text.splitlines() if entry.strip()}
@@ -366,7 +337,7 @@ def ensure_gitignore(root: Path) -> Path | None:
         parts.append(text + "\n")
     elif text:
         parts.append(text)
-    parts.append("# agent-memory store + live prompt state (auto-generated)\n")
+    parts.append("# agent-memory store (auto-generated)\n")
     parts.append("\n".join(missing) + "\n")
     gitignore.write_text("".join(parts))
     return gitignore
@@ -380,18 +351,6 @@ def install_cursor(
     skip_gemini: bool = False,
     interactive: bool | None = None,
 ) -> dict[str, Path]:
-    """Merge agent-memory into the project's `.cursor/` config.
-
-    Safe to re-run: merges MCP servers and hook lists without wiping
-    unrelated entries. Also writes the ``agent-memory`` skill (how to use
-    the tools well) and ``.cursor/agent-memory-sdk.md`` so Cursor SDK
-    users know to pass ``setting_sources=["project"]``.
-
-    Gemini is not skipped silently: a TTY always prompts (configure vs
-    skip); non-interactive installs need ``--gemini-api-key`` /
-    ``GEMINI_API_KEY`` / project ``.env`` / existing credentials, or
-    explicit ``--skip-gemini``.
-    """
     root = Path(project).resolve()
     cursor = root / ".cursor"
     cursor.mkdir(parents=True, exist_ok=True)
@@ -400,7 +359,6 @@ def install_cursor(
     written: dict[str, Path] = {}
 
     if interactive is None:
-        # Always prefer asking when we can — never default to silent skip.
         interactive = not skip_gemini and sys.stdin.isatty()
 
     provider_env = resolve_gemini(
@@ -422,14 +380,11 @@ def install_cursor(
             str(root),
         ],
     }
-    # Non-secret only in mcp.json (often committed). The API key lives in
-    # gitignored ``.agent_memory/credentials.env`` and is loaded at runtime.
     if provider_env.get("AGENT_MEMORY_PROVIDER"):
         server["env"] = {
             "AGENT_MEMORY_PROVIDER": provider_env["AGENT_MEMORY_PROVIDER"],
         }
     else:
-        # Explicit skip / no provider: drop stale provider env from mcp.json.
         server.pop("env", None)
     servers[SERVER_NAME] = server
     _write_json(mcp_path, mcp)
@@ -442,6 +397,17 @@ def install_cursor(
     hooks_doc = _read_json(hooks_path, {"version": 1, "hooks": {}})
     hooks_doc["version"] = 1
     hooks = hooks_doc.setdefault("hooks", {})
+    for stale_event in ("afterAgentResponse",):
+        if stale_event in hooks:
+            cleaned_stale = [
+                entry
+                for entry in (hooks.get(stale_event) or [])
+                if "agent_memory.cursor.hook" not in str(entry.get("command", ""))
+            ]
+            if cleaned_stale:
+                hooks[stale_event] = cleaned_stale
+            else:
+                hooks.pop(stale_event, None)
     for event in HOOK_EVENTS:
         entries = list(hooks.get(event) or [])
         entries = [
@@ -461,6 +427,7 @@ def install_cursor(
     written["rule"] = rule_path
 
     written["skill"] = write_skill(root)
+    written["commands"] = write_commands(root)
 
     sdk_guide_path = cursor / SDK_GUIDE_NAME
     sdk_guide_path.write_text(SDK_GUIDE_BODY)

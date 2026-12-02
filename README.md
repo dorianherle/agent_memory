@@ -2,11 +2,14 @@
 
 Local Git-backed memory for agents that work across sessions.
 
-Every turn the agent receives a state packet of at most 1,200 characters (about 200 tokens). The packet is rendered from the notebook, with no model call. When that is not enough, one `memory_find` call returns the original note.
+Ordinary chat stays in chat. The notebook tracks four explicit things inside `.agent_memory/` (separate from your project's `.git/`):
 
-- **State packet.** Goal, steering, handoff, open questions, and related notes.
-- **File lineage.** Each note is a Git commit. Declared files are hashed, and a later edit marks the note `[stale]`. `memory_inspect` opens the saved snapshot.
-- **Compression.** `memory_summarize` folds finished steps into one summary.
+- **Goal.** Set explicitly with `/agent_memory_goal …` or `Goal: …` (or interactively via `/agent_memory_grill_me`).
+- **Guardrails.** Pinned constraints (`/agent_memory_guardrail …` or `Guardrail: …`) that survive summaries.
+- **Decisions, dead ends, and handoffs.** Saved with `memory_save` (or `/agent_memory_save`), folded with `memory_summarize`, and searched on demand with `memory_find`.
+- **Code snapshots & drift.** Every note commits a Git snapshot of your files. Edited files stamp affected notes `[stale]` and show a 1-line uncheckpointed-edits nudge; `memory_inspect(id)` rewinds files safely.
+
+The state packet is deterministically compiled (≤1,200 characters, zero LLM calls). The Python API works without an IDE or model service. [How Agent Memory works](docs/how-agent-memory-works.html)
 
 [Overview (PDF)](paper/agent_memory_overview.pdf) · [Technical paper (PDF)](paper/agent_memory_paper.pdf) · [Paper (Markdown)](paper/PAPER.md)
 
@@ -97,34 +100,32 @@ For semantic search on top of local SQLite FTS5, pass `--gemini-api-key "$GEMINI
 
 ### Cursor
 
-After install, each turn includes a `# MEMORY STATE` block:
+`agent-memory cursor install` wires MCP tools, hooks, and four slash commands (`/agent_memory_goal`, `/agent_memory_guardrail`, `/agent_memory_save`, `/agent_memory_grill_me`). Each turn packet fits within 1,200 characters:
 
 ```text
 ## Goal
 [a1b2c3d4] Fix duplicate checkout writes
 
-## Steering
+## Guardrails
 [e5f6a7b8] Keep the public API unchanged
 
 ## Handoff
 [11111111] Idempotency patch ready
 Rejected: blind retry duplicates writes.
 Next: pytest tests/test_checkout.py -k retry
+Open: does the timeout fixture reproduce production?
 
-## Open questions
-[22222222] Does the timeout fixture reproduce production?
+## Related
+[88de104c] [stale] Dead end: advisory lock dropped by pooler … [more]
 ```
 
 | Tool | What it does |
 | --- | --- |
-| `memory_save` | Save a finding, decision, or handoff |
-| `memory_find` | Search notes. `full=True` returns the uncut body |
-| `memory_summarize` | Fold finished notes into one summary |
-| `memory_open_questions` | Track or close an open question |
-| `memory_inspect` / `memory_branch` | Open an older snapshot, or continue from it |
-| `memory_goal_create` / `memory_goal_list` / `memory_goal_use` | Isolated goal workspaces |
-
-The live timeline is `.agent_memory/live/index.html`.
+| `memory_save` | Save a finding, decision, handoff (`handoff=True`), or confirmed `role="goal"`/`"guardrail"` |
+| `memory_summarize` | Fold finished notes into one summary (`covers`) while keeping Goal & Guardrails pinned |
+| `memory_find` | Search notes (`full=True` or `ids=[...]` returns uncut bodies) |
+| `memory_history` / `memory_delete` | View timeline headlines or tombstone noisy notes |
+| `memory_inspect` / `memory_inspect_done` / `memory_branch` | Inspect an older file snapshot, or pivot onto a new branch |
 
 ### Python
 

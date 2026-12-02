@@ -1,29 +1,13 @@
 import json
 from types import SimpleNamespace
 
-from agent_memory.core import Memory
-from agent_memory.prompt import MEMORY_INSTRUCTIONS
+from agent_memory.core import Memory, parse_command
+from agent_memory.prompt import GRILL_ME_INSTRUCTIONS, MEMORY_INSTRUCTIONS
 from agent_memory.tools import MEMORY_TOOL, MEMORY_TOOL_NAME, MEMORY_TOOLS, call_tool
 
 
 def wrap(target, memory: Memory, **options):
-    """Give a supported SDK long-term memory with one call.
-
-    OpenAI (and compatible) clients::
-
-        client = wrap(OpenAI(), memory)
-        client.chat.completions.create(...)
-
-    Cursor SDK, from the Agent class — registers the memory tool and
-    prepends MEMORY STATE on every send::
-
-        with wrap(Agent, memory, model="composer-2.5", cwd=".") as agent:
-            agent.send("...").wait()
-
-    Cursor SDK, from an agent that already exists — send injection only::
-
-        agent = wrap(existing_agent, memory)
-    """
+    """Give a supported SDK long-term memory with one call."""
     if isinstance(target, type) and callable(getattr(target, "create", None)):
         return wrap_agent(target, memory, **options)
     if hasattr(target, "chat"):
@@ -54,12 +38,7 @@ def memory_custom_tools(memory: Memory) -> dict:
 
 
 def wrap_agent(agent_cls, memory: Memory, *, cwd=".", custom_tools=None, **options):
-    """Create a Cursor agent with memory.
-
-    The memory tool is registered as a custom tool at creation, and every
-    send() prepends the memory instructions and the current MEMORY STATE.
-    All other options go through to Agent.create unchanged.
-    """
+    """Create a Cursor agent with memory."""
     from cursor_sdk import LocalAgentOptions
 
     tools = {**memory_custom_tools(memory), **dict(custom_tools or {})}
@@ -72,9 +51,7 @@ def wrap_agent(agent_cls, memory: Memory, *, cwd=".", custom_tools=None, **optio
 
 
 class MemoryEnhancedCursor:
-    """Wraps a Cursor agent so every send() carries the memory
-    instructions and the current MEMORY STATE. Everything else passes
-    through to the real agent."""
+    """Wraps a Cursor agent so every send() carries instructions and MEMORY STATE."""
 
     def __init__(self, agent, memory: Memory) -> None:
         self.agent = agent
@@ -97,14 +74,7 @@ class MemoryEnhancedCursor:
 
 
 class MemoryEnhancedOpenAI:
-    """Drop-in wrapper around an OpenAI-compatible client.
-
-    It only acts at the two boundaries of a request. Before the request
-    goes out it injects the memory instructions, MEMORY STATE and the
-    memory tool. When the model answers with a memory call, the wrapper
-    runs it against the store and fires the next request. Text and your
-    own tool calls are returned unchanged.
-    """
+    """Drop-in wrapper around an OpenAI-compatible client."""
 
     def __init__(self, client, memory: Memory) -> None:
         self.client = client
@@ -115,14 +85,21 @@ class MemoryEnhancedOpenAI:
 
     def create(self, messages, tools=None, **kwargs):
         current_prompt = ""
+        kind = None
         for message in reversed(messages):
             if isinstance(message, dict) and message.get("role") == "user":
                 if isinstance(message.get("content"), str):
                     current_prompt = message["content"]
-                    self.memory.ensure_goal(current_prompt)
+                    kind, _ = parse_command(current_prompt)
+                    self.memory.capture_prompt(current_prompt)
                 break
+        system_prompt = (
+            f"{MEMORY_INSTRUCTIONS}\n\n{GRILL_ME_INSTRUCTIONS}"
+            if kind == "grill_me"
+            else MEMORY_INSTRUCTIONS
+        )
         messages = [
-            {"role": "system", "content": MEMORY_INSTRUCTIONS},
+            {"role": "system", "content": system_prompt},
             {"role": "system", "content": ""},
             *messages,
         ]
@@ -141,9 +118,7 @@ class MemoryEnhancedOpenAI:
             calls = message.tool_calls or []
             if not calls:
                 return response
-            if any(
-                call.function.name != MEMORY_TOOL_NAME for call in calls
-            ):
+            if any(call.function.name != MEMORY_TOOL_NAME for call in calls):
                 for call in calls:
                     if call.function.name == MEMORY_TOOL_NAME:
                         result = call_tool(
@@ -168,10 +143,10 @@ class MemoryEnhancedOpenAI:
                 )
 
     def _refresh_state(self, messages, question=""):
-        # Own slot, replaced before every request; never accumulate packets.
+        packet = self.memory.render_packet(question)
         messages[1] = {
             "role": "system",
-            "content": f"MEMORY STATE\n{self.memory.render_packet(question)}",
+            "content": f"MEMORY STATE\n{packet}" if packet else "MEMORY STATE\n(empty)",
         }
 
     def _stream(self, messages, tools, kwargs, question=""):
@@ -198,13 +173,9 @@ class MemoryEnhancedOpenAI:
                         if piece.function.arguments:
                             call["arguments"] += piece.function.arguments
 
-            # After state: the stream is done. Only a pure memory call
-            # keeps the loop going; anything else was the final answer.
             if not calls:
                 return
-            if any(
-                call["name"] != MEMORY_TOOL_NAME for call in calls
-            ):
+            if any(call["name"] != MEMORY_TOOL_NAME for call in calls):
                 for call in calls:
                     if call["name"] == MEMORY_TOOL_NAME:
                         call_tool(

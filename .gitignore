@@ -2,10 +2,8 @@
 .agent_memory/
 .agent_memory_archive_*/
 .env
-memory/_sandbox*/
 __pycache__/
 .venv/
-.codegraph/
 .pytest_cache/
 dist/
 *.egg-info/
@@ -13,7 +11,3 @@ dist/
 .mypy_cache/
 .coverage
 htmlcov/
-.cursor/MEMORY_STATE.md
-.cursor/rules/agent-memory-state.mdc
-labs/**/deps/
-

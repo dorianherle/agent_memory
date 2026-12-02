@@ -131,7 +131,6 @@ class TestFind(MemoryTestCase):
 
     def test_query_without_provider_uses_fts(self):
         from agent_memory import call_tool
-        from agent_memory.prompt import SUBSTRING_FALLBACK
 
         with patch.dict(os.environ, {"AGENT_MEMORY_PROVIDER": ""}, clear=False):
             result = call_tool(
@@ -140,7 +139,6 @@ class TestFind(MemoryTestCase):
                 {"action": "find", "query": "matrix"},
             )
         self.assertIn("Created matrix", result)
-        self.assertNotIn(SUBSTRING_FALLBACK, result)
 
     def test_query_fts_matches_any_word(self):
         self.save("Authentication now uses a timeout of 30 seconds.")
@@ -203,8 +201,8 @@ class TestFind(MemoryTestCase):
     def test_search_skips_transcript(self):
         from agent_memory import call_tool
 
-        self.memory.auto_save("Auth timeout is 30s\nWhy: measured")
-        self.memory.save_user("please check the Auth timeout")
+        self.memory.save("Auth timeout is 30s\nWhy: measured", {"auto": True}, _snapshot=False)
+        self.memory.set_goal("please check the Auth timeout")
         result = call_tool(
             self.memory,
             "memory",
@@ -215,8 +213,10 @@ class TestFind(MemoryTestCase):
     def test_ids_can_open_auto_saves(self):
         from agent_memory import call_tool
 
-        item_id = self.memory.auto_save(
-            "Auth timeout is 30s\nWhy: measured in src/auth.py:88"
+        item_id = self.memory.save(
+            "Auth timeout is 30s\nWhy: measured in src/auth.py:88",
+            {"auto": True},
+            _snapshot=False,
         )
         result = call_tool(
             self.memory,
@@ -241,7 +241,6 @@ class TestFind(MemoryTestCase):
 
     def test_text_search_does_not_announce_fallback(self):
         from agent_memory import call_tool
-        from agent_memory.prompt import SUBSTRING_FALLBACK
 
         result = call_tool(
             self.memory,
@@ -249,7 +248,6 @@ class TestFind(MemoryTestCase):
             {"action": "find", "text": "Fixed"},
         )
         self.assertIn("Fixed matrix", result)
-        self.assertNotIn(SUBSTRING_FALLBACK, result)
 
     def test_find_tool_respects_limit_and_symbolic_operator_query(self):
         from agent_memory import call_tool

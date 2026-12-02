@@ -1,0 +1,1064 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How Agent Memory Works</title>
+<style>
+:root {
+  --bg: #f6f4ef;
+  --card: #ffffff;
+  --stage: #f8f7f3;
+  --ink: #161b26;
+  --muted: #556070;
+  --line: #dfdcd3;
+  --indigo: #4338ca;
+  --indigo-soft: #eef0ff;
+  --indigo-line: #c7d0fe;
+  --teal: #0f766e;
+  --teal-soft: #e6f5f2;
+  --teal-line: #9cd6cd;
+  --amber: #b45309;
+  --amber-soft: #fef3e2;
+  --amber-line: #f3c888;
+  --rose: #be123c;
+  --rose-soft: #fff0f3;
+  --code-bg: #181e2c;
+  --code-ink: #e8edf7;
+  --serif: "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  --mono: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 18px;
+}
+h1, h2, h3, p { margin: 0; }
+button, a { font: inherit; }
+a { color: var(--indigo); text-underline-offset: 3px; }
+button:focus-visible, a:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--indigo);
+  outline-offset: 2px;
+}
+code {
+  font: 0.87em/1.35 var(--mono);
+  background: #efece4;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.shell {
+  width: 100%;
+  max-width: 820px;
+}
+
+/* Minimal top bar */
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 0 2px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--ink);
+}
+.brand svg { width: 24px; height: 24px; flex-shrink: 0; }
+.brand span { color: var(--muted); font-weight: 500; }
+.kbd-hint {
+  font: 12px var(--mono);
+  color: var(--muted);
+}
+
+/* Main focused card */
+.deck {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 2px 6px rgba(22, 27, 38, .04), 0 18px 40px rgba(22, 27, 38, .05);
+  overflow: hidden;
+}
+
+/* Clickable step strip */
+.steps-bar {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  border-bottom: 1px solid var(--line);
+  background: #fbfaf7;
+}
+.step-pip {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  padding: 11px 6px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  color: var(--muted);
+  transition: color .15s, background .15s, border-color .15s;
+}
+.step-pip:hover { background: #f3f1ea; color: var(--ink); }
+.step-pip .n { font: 700 11px var(--mono); }
+.step-pip .lbl { font-size: 11px; font-weight: 550; white-space: nowrap; }
+.step-pip[aria-current="step"] {
+  color: var(--indigo);
+  border-bottom-color: var(--indigo);
+  background: var(--card);
+}
+.step-pip.done .n { color: var(--teal); }
+.step-pip.has-note .n::after {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--amber);
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+/* Step content area */
+.body {
+  padding: 24px 34px 20px;
+}
+.eyebrow {
+  font: 700 11px/1 var(--mono);
+  letter-spacing: .09em;
+  text-transform: uppercase;
+  color: var(--indigo);
+}
+.title {
+  margin-top: 8px;
+  font-family: var(--serif);
+  font-weight: 400;
+  font-size: clamp(24px, 3vw, 31px);
+  line-height: 1.15;
+  letter-spacing: -.02em;
+}
+.copy {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.55;
+  min-height: 46px;
+  max-width: 710px;
+}
+.copy strong { color: var(--ink); font-weight: 600; }
+
+/* Fixed-height visual stage so Next button never jumps */
+.stage {
+  margin-top: 18px;
+  min-height: 256px;
+  background: var(--stage);
+  border: 1px solid #e6e3da;
+  border-radius: 12px;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  animation: fade .18s ease-out;
+}
+@keyframes fade {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Quiet autosaving notes field */
+.notes-wrap {
+  margin-top: 14px;
+}
+.notes-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.notes-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.notes-meta label {
+  font: 650 11px/1 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.save-status {
+  font: 11px/1 var(--mono);
+  color: var(--teal);
+  opacity: 0;
+  transition: opacity .2s;
+}
+.save-status.show { opacity: 1; }
+.notes-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.note-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--muted);
+  font: 550 11.5px var(--sans);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 2px;
+  transition: color .15s, text-decoration-color .15s;
+}
+.note-link:hover { color: var(--indigo); text-decoration-color: currentColor; }
+.note-link.linked { color: var(--teal); }
+.notes-box {
+  width: 100%;
+  resize: vertical;
+  min-height: 54px;
+  max-height: 160px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fcfbf8;
+  color: var(--ink);
+  font: 13.5px/1.45 var(--sans);
+  transition: border-color .15s, background .15s;
+}
+.notes-box::placeholder { color: #8c94a1; }
+.notes-box:focus {
+  outline: none;
+  border-color: var(--indigo);
+  background: var(--card);
+}
+
+/* Controls footer */
+.controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 34px 20px;
+  border-top: 1px solid var(--line);
+  background: #fcfbf8;
+}
+.btn {
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  padding: 9px 16px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, color .15s, transform .1s;
+}
+.btn:hover:not(:disabled) { border-color: #b8b3a6; }
+.btn:disabled { opacity: .38; cursor: default; }
+.btn.primary {
+  background: var(--indigo);
+  border-color: var(--indigo);
+  color: #fff;
+}
+.btn.primary:hover { background: #3730a3; border-color: #3730a3; }
+.dots {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.dots i {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  background: #d5d1c7;
+  transition: width .2s, background .2s;
+}
+.dots i.on { width: 22px; background: var(--indigo); }
+
+/* --- Step visuals (clean, focused, zero clutter) --- */
+
+/* Step 1: Two repos */
+.split-repos {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.repo-box {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+.repo-box.mem {
+  border-color: var(--indigo-line);
+  background: #fafaff;
+}
+.pill {
+  display: inline-block;
+  font: 700 10.5px/1 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: #efece4;
+  color: var(--muted);
+}
+.pill.indigo { background: var(--indigo-soft); color: var(--indigo); }
+.pill.teal { background: var(--teal-soft); color: var(--teal); }
+.pill.amber { background: var(--amber-soft); color: var(--amber); }
+.pill.rose { background: var(--rose-soft); color: var(--rose); }
+.repo-box h3 { font-size: 16px; margin-top: 10px; }
+.file-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  font: 12.5px/1.75 var(--mono);
+  color: var(--muted);
+}
+.file-list b { color: var(--ink); font-weight: 600; }
+.note-line {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Step 2: Filter & pin */
+.filter-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.filter-row {
+  display: grid;
+  grid-template-columns: 1fr 28px 1fr;
+  align-items: center;
+  gap: 10px;
+}
+.bubble {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 13px;
+  font-size: 13.5px;
+}
+.bubble small {
+  display: block;
+  font: 700 10px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.arrow { text-align: center; color: var(--muted); font-size: 16px; }
+.outcome {
+  border-radius: 9px;
+  padding: 10px 13px;
+  font-size: 13px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.outcome.skip { opacity: .65; border-style: dashed; }
+.outcome.goal { border-color: var(--indigo-line); background: var(--indigo-soft); }
+.outcome.guard { border-color: var(--amber-line); background: var(--amber-soft); }
+
+/* Step 3: Commit = note + snapshot */
+.commit-card {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  background: var(--card);
+  border: 1px solid var(--indigo-line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.commit-left {
+  padding: 15px 17px;
+  border-right: 1px solid var(--line);
+}
+.commit-left h3 { font-size: 14.5px; margin-top: 8px; }
+.commit-left p { font-size: 13px; color: var(--muted); margin-top: 5px; }
+.commit-right {
+  padding: 15px 17px;
+  background: #f5fbf9;
+}
+.commit-right h3 { font-size: 14px; margin-top: 8px; color: var(--teal); }
+.mini-tree {
+  margin-top: 8px;
+  font: 12px/1.65 var(--mono);
+  color: #15534d;
+}
+.chain {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.node {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font: 12px var(--mono);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.node.pin { border-color: var(--amber-line); background: var(--amber-soft); }
+.node.active { border-color: var(--indigo); background: var(--indigo-soft); color: var(--indigo); font-weight: 700; }
+.node.dim { opacity: .48; border-style: dashed; }
+
+/* Step 4: State packet */
+.packet-wrap {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr;
+  gap: 16px;
+  align-items: center;
+}
+.packet {
+  margin: 0;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  border-radius: 10px;
+  padding: 14px 16px;
+  font: 12px/1.55 var(--mono);
+  white-space: pre-wrap;
+}
+.packet .h { color: #a5b4fc; font-weight: 700; }
+.packet .id { color: #7dd3fc; }
+.packet .k { color: #6ee7b7; }
+.packet .m { color: #94a3b8; }
+.packet .st { color: #fbbf24; font-weight: 700; }
+.packet-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fact {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.fact strong { display: block; font-size: 13px; margin-bottom: 2px; }
+.fact span { color: var(--muted); font-size: 12.5px; }
+.cap-bar {
+  margin-top: 6px;
+  height: 7px;
+  border-radius: 99px;
+  background: #e5e2d9;
+  overflow: hidden;
+}
+.cap-bar i { display: block; height: 100%; width: 43%; background: var(--indigo); border-radius: 99px; }
+
+/* Step 5: Drift -> stale */
+.drift-flow {
+  display: grid;
+  grid-template-columns: 1fr 30px 1.25fr;
+  align-items: center;
+  gap: 12px;
+}
+.drift-trigger {
+  background: var(--card);
+  border: 1px solid var(--amber-line);
+  border-radius: 10px;
+  padding: 15px 16px;
+}
+.drift-trigger h3 { font-size: 14.5px; margin-top: 8px; }
+.drift-trigger p { font-size: 12.5px; color: var(--muted); margin-top: 5px; }
+
+/* Step 6: Fold & find */
+.fold-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.fold-box {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 13px 16px;
+}
+.fold-box.find {
+  border-color: var(--teal-line);
+  background: #f5fbf9;
+}
+.fold-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.fold-result {
+  font: 12.5px/1.5 var(--mono);
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--teal-line);
+  border-radius: 7px;
+  padding: 9px 11px;
+}
+
+/* Step 7: Time travel */
+.tt-svg { width: 100%; height: auto; display: block; }
+.tt-split {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.tt-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 13px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.tt-card strong { color: var(--ink); display: block; margin-bottom: 2px; font-size: 13px; }
+
+/* Quiet footer details below the card */
+.below {
+  margin-top: 14px;
+  padding: 0 4px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.below details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 550;
+}
+.below details summary:hover { color: var(--ink); }
+.src-links {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font: 12px var(--mono);
+}
+
+@media (max-width: 720px) {
+  .steps-bar .lbl { display: none; }
+  .body { padding: 22px 20px 18px; }
+  .controls { padding: 14px 20px 16px; }
+  .split-repos, .commit-card, .packet-wrap, .drift-flow, .tt-split { grid-template-columns: 1fr; }
+  .commit-left { border-right: 0; border-bottom: 1px solid var(--line); }
+  .filter-row { grid-template-columns: 1fr; gap: 4px; }
+  .arrow { display: none; }
+  .kbd-hint { display: none; }
+}
+</style>
+</head>
+<body>
+
+<div class="shell">
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <rect x="2" y="2" width="28" height="28" rx="7" fill="#4338ca"/>
+        <path d="M9 11h14M9 16h9M9 21h14" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
+        <circle cx="23" cy="16" r="2.8" fill="#6ee7b7"/>
+      </svg>
+      Agent Memory <span>/ how it works</span>
+    </div>
+    <span class="kbd-hint">Use ← → keys or click Next</span>
+  </header>
+
+  <main class="deck" aria-live="polite">
+    <nav class="steps-bar" aria-label="Walkthrough steps">
+      <button type="button" class="step-pip" data-step="0" aria-current="step"><span class="n">01</span><span class="lbl">Storage</span></button>
+      <button type="button" class="step-pip" data-step="1"><span class="n">02</span><span class="lbl">Goal</span></button>
+      <button type="button" class="step-pip" data-step="2"><span class="n">03</span><span class="lbl">Save</span></button>
+      <button type="button" class="step-pip" data-step="3"><span class="n">04</span><span class="lbl">Packet</span></button>
+      <button type="button" class="step-pip" data-step="4"><span class="n">05</span><span class="lbl">Stale</span></button>
+      <button type="button" class="step-pip" data-step="5"><span class="n">06</span><span class="lbl">Fold &amp; Find</span></button>
+      <button type="button" class="step-pip" data-step="6"><span class="n">07</span><span class="lbl">Rewind</span></button>
+    </nav>
+
+    <div class="body">
+      <div class="eyebrow" id="eyebrow"></div>
+      <h1 class="title" id="title"></h1>
+      <p class="copy" id="copy"></p>
+      <div class="stage" id="stage"></div>
+      <div class="notes-wrap">
+        <div class="notes-bar">
+          <div class="notes-meta">
+            <label for="stepNote" id="noteLabel">Notes · Step 01</label>
+            <span class="save-status" id="saveStatus">Saved</span>
+          </div>
+          <div class="notes-actions">
+            <button type="button" class="note-link" id="syncFileBtn" hidden title="Pick a local .md file once to auto-write notes to disk">Auto-save to file</button>
+            <button type="button" class="note-link" id="copyNotesBtn">Copy all</button>
+            <button type="button" class="note-link" id="exportNotesBtn">Export .md</button>
+          </div>
+        </div>
+        <textarea id="stepNote" class="notes-box" rows="2" placeholder="Jot a note or question on this step (autosaves)…"></textarea>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button type="button" class="btn" id="prevBtn" disabled>← Back</button>
+      <div class="dots" id="dots" aria-hidden="true"></div>
+      <button type="button" class="btn primary" id="nextBtn">Next →</button>
+    </div>
+  </main>
+
+  <div class="below">
+    <details>
+      <summary>Source files &amp; links</summary>
+      <div class="src-links">
+        <a href="../agent_memory/core.py">core.py</a>
+        <a href="../agent_memory/git_ops.py">git_ops.py</a>
+        <a href="../agent_memory/catalog.py">catalog.py</a>
+        <a href="../agent_memory/search.py">search.py</a>
+        <a href="../agent_memory/prompt.py">prompt.py</a>
+        <a href="../agent_memory/cursor/hook.py">hook.py</a>
+        <a href="../agent_memory/wrappers.py">wrappers.py</a>
+        <a href="seeded-memory-trial.html">Coding trial</a>
+        <a href="../README.md">README</a>
+      </div>
+    </details>
+    <span>Local · Git-backed · Zero LLM overhead</span>
+  </div>
+</div>
+
+<script>
+const STEPS = [
+  {
+    eyebrow: "Step 01 of 07 · Shadow Git",
+    title: "Your code stays in .git/. Memory gets its own hidden Git repo.",
+    copy: "Agent Memory creates a private Git repository inside <code>.agent_memory/</code>. It never touches your project's real <code>.git/</code> history, and automatically ignores secrets and build folders like <code>.env</code>, <code>.venv/</code>, and <code>node_modules/</code>.",
+    nextLabel: "Next: Setting a goal →",
+    render: () => `
+      <div class="split-repos">
+        <div class="repo-box">
+          <span class="pill teal">Your Project</span>
+          <h3>my-project/.git/</h3>
+          <ul class="file-list">
+            <li><b>checkout.py</b> — your working code</li>
+            <li><b>.git/</b> — untouched branches &amp; commits</li>
+            <li><b>.env, .venv/</b> — always excluded</li>
+          </ul>
+        </div>
+        <div class="repo-box mem">
+          <span class="pill indigo">Agent Memory</span>
+          <h3>my-project/.agent_memory/</h3>
+          <ul class="file-list">
+            <li><b>Git commits</b> — notes + code snapshots</li>
+            <li><b>catalog.sqlite3</b> — fast local FTS5 index</li>
+            <li><b>vectors-*.hnsw</b> — optional embeddings</li>
+          </ul>
+        </div>
+      </div>
+      <p class="note-line">Git is the source of truth. The SQLite catalog and vector index can be rebuilt from it at any time.</p>
+    `
+  },
+  {
+    eyebrow: "Step 02 of 07 · Explicit Intent",
+    title: "Goals and Guardrails are explicit — zero chat guessing.",
+    copy: "Normal chat is never guessed into memory. You set the Goal and Guardrails explicitly with <code>/agent_memory_goal</code> and <code>/agent_memory_guardrail</code> (or run <code>/agent_memory_grill_me</code> to align on them first). Both stay pinned across future summaries.",
+    nextLabel: "Next: Saving a finding →",
+    render: () => `
+      <div class="filter-rows">
+        <div class="filter-row">
+          <div class="bubble"><small>Normal chat</small>“Hey, why is checkout slow?”</div>
+          <div class="arrow">→</div>
+          <div class="outcome skip"><span>Stays in chat (updates search query only)</span><span class="pill">No commit</span></div>
+        </div>
+        <div class="filter-row">
+          <div class="bubble"><small>Explicit command</small><code>/agent_memory_goal</code> Fix duplicate checkout writes</div>
+          <div class="arrow">→</div>
+          <div class="outcome goal"><span><code>[a1b2c3d4]</code> Goal</span><span class="pill indigo">Pinned</span></div>
+        </div>
+        <div class="filter-row">
+          <div class="bubble"><small>Explicit command</small><code>/agent_memory_guardrail</code> Keep public API unchanged</div>
+          <div class="arrow">→</div>
+          <div class="outcome guard"><span><code>[e5f6a7b8]</code> Guardrail</span><span class="pill amber">Pinned</span></div>
+        </div>
+      </div>
+    `
+  },
+  {
+    eyebrow: "Step 03 of 07 · Snapshots",
+    title: "Every saved note is a Git commit with your code attached.",
+    copy: "When the agent hits a <strong>dead end</strong> or lands a <strong>milestone</strong> (or you run <code>/agent_memory_save</code>), <code>memory_save()</code> commits the note alongside a full snapshot of your working files. If files change without a save, the packet shows a quiet 1-line nudge.",
+    nextLabel: "Next: What the next session sees →",
+    render: () => `
+      <div class="commit-card">
+        <div class="commit-left">
+          <span class="pill indigo">Commit [88de104c] · Note</span>
+          <h3>Dead end: advisory lock dropped by pooler</h3>
+          <p>PgBouncer transaction pooling releases session locks between statements. Rejected <code>pg_advisory_lock</code>.</p>
+          <p style="margin-top:8px;font:11.5px var(--mono);color:var(--indigo)">payload: { agent: "agent", files: ["checkout.py"] }</p>
+        </div>
+        <div class="commit-right">
+          <span class="pill teal">Attached Git Tree</span>
+          <h3>Exact files at save time</h3>
+          <div class="mini-tree">
+            checkout.py &nbsp;(revision @ 88de)<br>
+            tests/test_checkout.py<br>
+            schema.sql
+          </div>
+        </div>
+      </div>
+      <div class="chain" aria-label="Commit history so far">
+        <span class="node pin">a1b2 · Goal</span><span>→</span>
+        <span class="node pin">e5f6 · Guardrail</span><span>→</span>
+        <span class="node active">88de · Dead end</span><span>→</span>
+        <span class="node">11f4 · Handoff</span>
+      </div>
+    `
+  },
+  {
+    eyebrow: "Step 04 of 07 · Passive Context",
+    title: "The next session starts with a 4-section, ≤1,200-char packet.",
+    copy: "Zero LLM calls: <code>render_packet()</code> compiles <strong>Goal</strong>, <strong>Guardrails</strong>, <strong>Handoff</strong> (latest checkpoint + <code>Next:</code>/<code>Open:</code> lines), and <strong>Related</strong> notes (matched to your current prompt via local SQLite FTS5).",
+    nextLabel: "Next: Detecting stale notes →",
+    render: () => `
+      <div class="packet-wrap">
+        <pre class="packet"><span class="h">## Goal</span>
+<span class="id">[a1b2c3d4]</span> Fix duplicate checkout writes
+
+<span class="h">## Guardrails</span>
+<span class="id">[e5f6a7b8]</span> Keep public API unchanged
+
+<span class="h">## Handoff</span>
+<span class="id">[11f4c902]</span> UNIQUE(merchant_id, key) passed tests.
+<span class="k">Next:</span> verify timeout retry fixture.
+
+<span class="h">## Related</span>
+<span class="id">[88de104c]</span> Dead end: advisory lock dropped <span class="m">… [more]</span></pre>
+        <div class="packet-facts">
+          <div class="fact">
+            <strong>Hard cap: 1,200 characters</strong>
+            <span>~125 tokens here. Unused Guardrail budget flows into Goal, Handoff &amp; Related.</span>
+            <div class="cap-bar"><i></i></div>
+          </div>
+          <div class="fact">
+            <strong>Handoff + Related</strong>
+            <span>Handoff picks the latest <code>handoff=True</code> note; Related searches active notes for your current prompt.</span>
+          </div>
+          <div class="fact">
+            <strong>Pointers, not dumps</strong>
+            <span>8-char IDs let the agent pull uncut bodies only when needed.</span>
+          </div>
+        </div>
+      </div>
+    `
+  },
+  {
+    eyebrow: "Step 05 of 07 · File Drift ([stale])",
+    title: "If a note's file changes later, that note gets stamped [stale].",
+    copy: "Suppose Monday's note says <em>“checkout.py uses advisory locks”</em>, and on Tuesday someone rewrites <code>checkout.py</code>. On Wednesday, Agent Memory runs a fast <code>git diff</code> against Monday's snapshot, sees <code>checkout.py</code> changed, and stamps <code>[stale]</code> so the new agent re-reads the file before trusting old claims.",
+    nextLabel: "Next: Folding & searching →",
+    render: () => `
+      <div class="drift-flow">
+        <div class="drift-trigger">
+          <span class="pill amber">Tuesday: file edited</span>
+          <h3><code>checkout.py</code> changed</h3>
+          <p>Diffed against commit <code>11f4c902</code>'s snapshot &amp; mentioned filenames.</p>
+        </div>
+        <div class="arrow">→</div>
+        <pre class="packet"><span class="h">## Handoff</span>
+<span class="id">[11f4c902]</span> <span class="st">[stale]</span> UNIQUE(merchant_id, key) passed tests.
+<span class="k">Next:</span> verify timeout retry fixture.
+
+<span class="m">Uncheckpointed edits: checkout.py — call memory_save when a milestone lands.</span></pre>
+      </div>
+      <p class="note-line"><strong>Why it matters:</strong> The agent is warned both that the old note's file moved on (<code>[stale]</code>) and that new edits haven't been checkpointed yet.</p>
+    `
+  },
+  {
+    eyebrow: "Step 06 of 07 · Folding & Search",
+    title: "Summaries list covered commit IDs; search pulls uncut bodies.",
+    copy: "<code>memory_summarize()</code> writes one new commit whose JSON trailer records <code>covers: [\"88de…\", \"11f4…\"]</code>. Active state hides any ID inside <code>covers</code> while Goal &amp; Guardrails stay pinned — and one <code>memory_find(..., full=True)</code> still retrieves any covered commit in full.",
+    nextLabel: "Next: Rewinding old code →",
+    render: () => `
+      <div class="fold-stack">
+        <div class="fold-box">
+          <div class="fold-head">
+            <span class="pill indigo">Commit [90aa51be] · memory_summarize()</span>
+            <span style="font-size:12px;color:var(--muted)">Trailer stores <code>"covers": ["88de104c", "11f4c902"]</code></span>
+          </div>
+          <div class="chain" style="margin-top:0;justify-content:flex-start">
+            <span class="node pin">a1b2 · Goal</span><span>→</span>
+            <span class="node pin">e5f6 · Guardrail</span><span>→</span>
+            <span class="node dim">88de (covered)</span>
+            <span class="node dim">11f4 (covered)</span><span>→</span>
+            <span class="node active">90aa · Summary</span>
+          </div>
+        </div>
+        <div class="fold-box find">
+          <div class="fold-head">
+            <span class="pill teal">memory_find(query="advisory lock", full=True)</span>
+            <span style="font-size:12px;color:var(--muted)">1 call · SQLite FTS5 + optional HNSW</span>
+          </div>
+          <div class="fold-result">
+            <strong>[88de104c]</strong> Dead end: advisory lock dropped by pooler<br>
+            PgBouncer transaction pooling releases session locks between statements. Rejected pg_advisory_lock for multi-statement checkout.
+          </div>
+        </div>
+      </div>
+    `
+  },
+  {
+    eyebrow: "Step 07 of 07 · Time Travel",
+    title: "Inspect old code snapshots — or branch from any checkpoint.",
+    copy: "Because every note is a Git commit, you can restore your project files to any past save to compare behavior or recover from a bad refactor. And that's the whole loop: <strong>shadow snapshots → bounded packet → drift check → on-demand search → safe rewind.</strong>",
+    nextLabel: "Start over ↺",
+    render: () => `
+      <svg class="tt-svg" viewBox="0 0 700 132" role="img" aria-label="Rewind to old snapshot and return">
+        <defs>
+          <marker id="a1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+          </marker>
+          <marker id="a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"/>
+          </marker>
+          <marker id="a3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+          </marker>
+        </defs>
+        <line x1="126" y1="68" x2="294" y2="68" stroke="#cbd5e1" stroke-width="2" marker-end="url(#a1)"/>
+        <line x1="354" y1="68" x2="534" y2="68" stroke="#cbd5e1" stroke-width="2" marker-end="url(#a1)"/>
+
+        <path d="M 555 42 Q 445 2 332 40" fill="none" stroke="#b45309" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#a2)"/>
+        <text x="444" y="16" text-anchor="middle" font-family="ui-monospace,monospace" font-size="11" font-weight="700" fill="#b45309">1. memory_inspect(88de)</text>
+
+        <path d="M 332 96 Q 445 130 555 96" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#a3)"/>
+        <text x="444" y="124" text-anchor="middle" font-family="ui-monospace,monospace" font-size="11" font-weight="700" fill="#0f766e">2. memory_inspect_done()</text>
+
+        <circle cx="96" cy="68" r="24" fill="#fef3e2" stroke="#b45309" stroke-width="2"/>
+        <text x="96" y="72" text-anchor="middle" font-family="ui-monospace,monospace" font-size="11" font-weight="700" fill="#78350f">a1b2</text>
+        <text x="96" y="108" text-anchor="middle" font-size="11.5" fill="#556070">Goal</text>
+
+        <circle cx="324" cy="68" r="24" fill="#fff" stroke="#b45309" stroke-width="2.2"/>
+        <text x="324" y="72" text-anchor="middle" font-family="ui-monospace,monospace" font-size="11" font-weight="700" fill="#b45309">88de</text>
+        <text x="324" y="108" text-anchor="middle" font-size="11.5" fill="#556070">Old snapshot</text>
+
+        <circle cx="564" cy="68" r="24" fill="#eef0ff" stroke="#4338ca" stroke-width="2.2"/>
+        <text x="564" y="72" text-anchor="middle" font-family="ui-monospace,monospace" font-size="11" font-weight="700" fill="#4338ca">90aa</text>
+        <text x="564" y="108" text-anchor="middle" font-size="11.5" fill="#556070">Current main</text>
+      </svg>
+      <div class="tt-split">
+        <div class="tt-card">
+          <strong><code>memory_inspect(id)</code> — look &amp; return</strong>
+          Rewinds files detached and locks saves until <code>memory_inspect_done()</code> snaps back.
+        </div>
+        <div class="tt-card">
+          <strong><code>memory_branch(id, name, label)</code> — pivot</strong>
+          Auto-summarizes the old line, restores files to <code>id</code>, and starts a fresh branch.
+        </div>
+      </div>
+    `
+  }
+];
+
+let current = 0;
+const pips = [...document.querySelectorAll(".step-pip")];
+const eyebrowEl = document.getElementById("eyebrow");
+const titleEl = document.getElementById("title");
+const copyEl = document.getElementById("copy");
+const stageEl = document.getElementById("stage");
+const prevBtn = document.getElementById("prevBtn");
+const nextBtn = document.getElementById("nextBtn");
+const dotsEl = document.getElementById("dots");
+const noteLabelEl = document.getElementById("noteLabel");
+const noteInput = document.getElementById("stepNote");
+const saveStatusEl = document.getElementById("saveStatus");
+const syncFileBtn = document.getElementById("syncFileBtn");
+const copyNotesBtn = document.getElementById("copyNotesBtn");
+const exportNotesBtn = document.getElementById("exportNotesBtn");
+
+const NOTES_KEY = "agent-memory-walkthrough-notes-v1";
+let notes = {};
+try {
+  notes = JSON.parse(localStorage.getItem(NOTES_KEY) || "{}") || {};
+} catch (_) {
+  notes = {};
+}
+let fileHandle = null;
+let saveTimer = null;
+let statusTimer = null;
+
+if (typeof window.showSaveFilePicker === "function") {
+  syncFileBtn.hidden = false;
+}
+
+function formatAllNotes() {
+  const blocks = [];
+  STEPS.forEach((s, i) => {
+    const val = (notes[i] || "").trim();
+    if (val) blocks.push(`## ${s.eyebrow}\n${val}`);
+  });
+  return blocks.length ? `# Agent Memory Walkthrough Notes\n\n${blocks.join("\n\n")}\n` : "";
+}
+
+function flashStatus(text) {
+  saveStatusEl.textContent = text;
+  saveStatusEl.classList.add("show");
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => saveStatusEl.classList.remove("show"), 1800);
+}
+
+function updateNoteIndicators() {
+  let count = 0;
+  pips.forEach((p, i) => {
+    const has = Boolean((notes[i] || "").trim());
+    p.classList.toggle("has-note", has);
+    if (has) count++;
+  });
+  copyNotesBtn.textContent = count ? `Copy all (${count})` : "Copy all";
+}
+
+async function writeLinkedFile() {
+  if (!fileHandle) return;
+  try {
+    const writable = await fileHandle.createWritable();
+    await writable.write(formatAllNotes());
+    await writable.close();
+    flashStatus("Saved to file");
+  } catch (_) {
+    flashStatus("Saved locally");
+  }
+}
+
+function persistNote() {
+  notes[current] = noteInput.value;
+  try {
+    localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
+  } catch (_) {}
+  updateNoteIndicators();
+  flashStatus(fileHandle ? "Saving…" : "Saved");
+  if (fileHandle) {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(writeLinkedFile, 250);
+  }
+}
+
+noteInput.addEventListener("input", persistNote);
+
+syncFileBtn.addEventListener("click", async () => {
+  try {
+    fileHandle = await window.showSaveFilePicker({
+      suggestedName: "how-agent-memory-works.notes.md",
+      types: [{ description: "Markdown", accept: { "text/markdown": [".md"] } }]
+    });
+    syncFileBtn.textContent = "Synced to file ✓";
+    syncFileBtn.classList.add("linked");
+    await writeLinkedFile();
+  } catch (_) {}
+});
+
+copyNotesBtn.addEventListener("click", async () => {
+  const md = formatAllNotes();
+  if (!md) { flashStatus("No notes yet"); return; }
+  try {
+    await navigator.clipboard.writeText(md);
+    flashStatus("Copied all notes");
+  } catch (_) {
+    const ta = document.createElement("textarea");
+    ta.value = md;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    flashStatus("Copied all notes");
+  }
+});
+
+exportNotesBtn.addEventListener("click", () => {
+  const md = formatAllNotes();
+  if (!md) { flashStatus("No notes yet"); return; }
+  const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "how-agent-memory-works.notes.md";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  flashStatus("Exported .md");
+});
+
+dotsEl.innerHTML = STEPS.map(() => "<i></i>").join("");
+const dots = [...dotsEl.children];
+
+function show(index) {
+  current = (index + STEPS.length) % STEPS.length;
+  const s = STEPS[current];
+
+  pips.forEach((p, i) => {
+    if (i === current) p.setAttribute("aria-current", "step");
+    else p.removeAttribute("aria-current");
+    p.classList.toggle("done", i < current);
+  });
+  dots.forEach((d, i) => d.classList.toggle("on", i === current));
+
+  eyebrowEl.textContent = s.eyebrow;
+  titleEl.textContent = s.title;
+  copyEl.innerHTML = s.copy;
+
+  // Retrigger subtle fade on step change
+  stageEl.style.animation = "none";
+  stageEl.offsetHeight;
+  stageEl.style.animation = "";
+  stageEl.innerHTML = s.render();
+
+  const num = String(current + 1).padStart(2, "0");
+  noteLabelEl.textContent = `Notes · Step ${num}`;
+  noteInput.value = notes[current] || "";
+  noteInput.placeholder = `Jot a note or question on Step ${num} (autosaves)…`;
+  updateNoteIndicators();
+
+  prevBtn.disabled = current === 0;
+  nextBtn.textContent = s.nextLabel;
+}
+
+pips.forEach((p, i) => p.addEventListener("click", () => show(i)));
+prevBtn.addEventListener("click", () => { if (current > 0) show(current - 1); });
+nextBtn.addEventListener("click", () => show(current + 1));
+
+document.addEventListener("keydown", e => {
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  if (e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT")) return;
+  if (e.key === "ArrowRight") show(current + 1);
+  if (e.key === "ArrowLeft" && current > 0) show(current - 1);
+});
+
+show(0);
+</script>
+</body>
+</html>

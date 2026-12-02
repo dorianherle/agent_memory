@@ -1,39 +1,33 @@
-from agent_memory.core import Memory
+from agent_memory.core import HANDOFF_KEY, Memory, active_goal, is_goal, is_guardrail
 from agent_memory.prompt import (
     FIND_DEFAULT_K,
     _transcript,
     render_find,
     render_timeline,
+    timeline_items,
 )
 
 ACTIONS = (
     "save",
     "find",
-    "delete",
     "history",
-    "graph",
+    "delete",
     "branch",
     "inspect",
     "inspect_done",
-    "open_questions",
-    "goal_create",
-    "goal_list",
-    "goal_use",
+    "graph",
 )
-GOAL_ACTIONS = ("goal_create", "goal_list", "goal_use")
 
 MEMORY_TOOL = {
     "type": "function",
     "function": {
         "name": "memory",
-        "strict": True,
+        "strict": False,
         "description": (
-            "Project memory. Actions: save (summary=true folds Recent); "
-            "find (headlines; full=true or ids= for bodies); history; "
-            "open_questions; delete; graph; branch/inspect "
-            "(restores files; inspect_done to return); "
-            "goal_create / goal_list / goal_use (isolated goal id + tree). "
-            "Pass goal= to target a goal workspace; omit it for this project notebook."
+            "Project memory notebook. Actions: "
+            "save (role='note'|'handoff'|'goal'|'guardrail', or summary=true to fold recent steps); "
+            "find (headlines by default; full=true or ids= for uncut bodies); "
+            "history; delete; branch/inspect (restores snapshot files; inspect_done returns); graph."
         ),
         "parameters": {
             "type": "object",
@@ -45,111 +39,73 @@ MEMORY_TOOL = {
                 },
                 "text": {
                     "type": ["string", "null"],
+                    "description": "save: note body. find: case-insensitive substring match.",
+                },
+                "role": {
+                    "type": ["string", "null"],
+                    "enum": ["note", "handoff", "goal", "guardrail", None],
                     "description": (
-                        "save: what to remember. "
-                        "find: match a substring of the entry text. "
+                        "save only: 'note' (default), 'handoff' (transfer checkpoint), "
+                        "or 'goal'/'guardrail' (only when explicitly requested/confirmed by the user)."
                     ),
+                },
+                "files": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                    "description": "save only: relative file paths this note depends on (for [stale] tracking).",
+                },
+                "handoff": {
+                    "type": ["boolean", "null"],
+                    "description": "save only: true to mark this note as the active handoff checkpoint.",
                 },
                 "payload": {
                     "type": ["object", "null"],
-                    "description": (
-                        "save: optional metadata to filter on later. "
-                        "find: match saved metadata."
-                    ),
+                    "description": "save/find: optional metadata dictionary.",
                     "additionalProperties": True,
                 },
                 "summary": {
                     "type": ["boolean", "null"],
-                    "description": (
-                        "save only: true to fold Recent behind this text."
-                    ),
+                    "description": "save only: true to fold recent work notes behind this summary.",
                 },
                 "ids": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
-                    "description": (
-                        "find / delete / open_questions: entry ids. "
-                        "open_questions: notes the question stands on, "
-                        "or questions to close."
-                    ),
+                    "description": "find / delete: commit ids (8-char prefix or full SHA).",
                 },
                 "query": {
                     "type": ["string", "null"],
-                    "description": (
-                        "find only: search by FTS5 keywords or semantic "
-                        "meaning."
-                    ),
+                    "description": "find only: search by FTS5 keywords or semantic meaning.",
                 },
                 "all_branches": {
                     "type": ["boolean", "null"],
-                    "description": (
-                        "find only: true to search every branch, not "
-                        "just the current one."
-                    ),
-                },
-                "html": {
-                    "type": ["boolean", "null"],
-                    "description": (
-                        "graph only: true to also write an explorable "
-                        "HTML page the user can open in a browser."
-                    ),
+                    "description": "find only: true to search every branch, including abandoned ones.",
                 },
                 "id": {
                     "type": ["string", "null"],
-                    "description": (
-                        "branch / inspect / goal_use: entry or goal id."
-                    ),
+                    "description": "branch / inspect: target snapshot commit id.",
                 },
                 "name": {
                     "type": ["string", "null"],
-                    "description": "branch: new branch name.",
+                    "description": "branch only: new branch name.",
                 },
                 "label": {
                     "type": ["string", "null"],
-                    "description": (
-                        "branch only, required: summary of the work being left behind."
-                    ),
+                    "description": "branch only (required): summary of the work left behind.",
                 },
                 "full": {
                     "type": ["boolean", "null"],
-                    "description": (
-                        "find/history: true for complete bodies. "
-                        "Default is headlines."
-                    ),
+                    "description": "find / history: true for uncut bodies.",
+                },
+                "limit": {
+                    "type": ["integer", "null"],
+                    "description": "find only: maximum number of results.",
                 },
                 "agent": {
                     "type": ["string", "null"],
-                    "description": (
-                        "save only: who is writing this entry "
-                        "(main, explore·abc123, …). Defaults to "
-                        "AGENT_MEMORY_AGENT or main."
-                    ),
-                },
-                "goal": {
-                    "type": ["string", "null"],
-                    "description": (
-                        "Optional goal id. Routes this call to that "
-                        "goal's isolated workspace. Omit for the "
-                        "project notebook. cwd=workspace needs no goal=."
-                    ),
+                    "description": "save only: writer label (defaults to AGENT_MEMORY_AGENT or 'agent').",
                 },
             },
-            "required": [
-                "action",
-                "text",
-                "payload",
-                "summary",
-                "ids",
-                "query",
-                "all_branches",
-                "html",
-                "id",
-                "name",
-                "label",
-                "full",
-                "agent",
-                "goal",
-            ],
+            "required": ["action"],
             "additionalProperties": False,
         },
     },
@@ -159,100 +115,22 @@ MEMORY_TOOLS = [MEMORY_TOOL]
 MEMORY_TOOL_NAME = "memory"
 
 
-# Shown on the live page. Reads that fire constantly (history) stay off it.
-_LOGGED_ACTIONS = {
-    "find",
-    "save",
-    "summarize",
-    "delete",
-    "branch",
-    "inspect",
-    "inspect_done",
-    "open_questions",
-    "goal_create",
-    "goal_use",
-}
-
-
-def _clip(value, limit: int = 120) -> str:
-    return str(value or "").split("\n", 1)[0].strip()[:limit]
-
-
-def _id_list(raw) -> str:
-    if not raw:
-        return ""
-    ids = [raw] if isinstance(raw, str) else list(raw)
-    return ", ".join(str(item)[:8] for item in ids[:6])
-
-
-def _action_detail(arguments: dict) -> str:
-    action = arguments.get("action") or ""
-    if action == "find":
-        shown = _id_list(arguments.get("ids"))
-        if shown:
-            return "ids=" + shown
-        if arguments.get("query"):
-            return "query=" + _clip(arguments.get("query"), 100)
-        if arguments.get("text"):
-            return "text=" + _clip(arguments.get("text"), 100)
-        return "headlines"
-    if action == "save":
-        return _clip(arguments.get("text"))
-    if action == "delete":
-        return "ids=" + _id_list(arguments.get("ids") or arguments.get("id"))
-    if action == "branch":
-        return _clip(arguments.get("label") or arguments.get("name"))
-    if action == "open_questions":
-        text = _clip(arguments.get("text"))
-        return text or "close"
-    if action in ("inspect", "goal_use"):
-        return _clip(arguments.get("id"), 12)
-    if action == "goal_create":
-        return _clip(arguments.get("text"))
-    return ""
-
-
-def _note_action(memory: Memory, arguments: dict) -> None:
-    """Record a tool call for the live page. Never fails the tool."""
-    action = arguments.get("action") or ""
-    if action == "save" and arguments.get("summary"):
-        action = "summarize"
-    if action not in _LOGGED_ACTIONS:
-        return
-    from agent_memory.live_html import record_action
-
-    record_action(memory, action, _action_detail(arguments))
-
-
 def call_tool(memory: Memory, name: str, arguments: dict) -> str:
-    """Run the memory tool and return the text result for the model.
-
-        call_tool(memory, "memory", {"action": "save", "text": "...", ...})
-    """
     if name != MEMORY_TOOL_NAME:
         result = f"Unknown tool {name}."
         memory._last_tool_result = result
         return result
     arguments = dict(arguments or {})
     try:
-        memory = _bound_memory(memory, arguments)
-        result = _run_action(memory, arguments)
+        if arguments.get("action") == "find":
+            with memory._read_operation():
+                result = _run_action(memory, arguments)
+        else:
+            result = _run_action(memory, arguments)
     except (ValueError, RuntimeError, KeyError, TypeError, OSError) as error:
         result = f"Error: {error}"
-    else:
-        _note_action(memory, arguments)
     memory._last_tool_result = result
     return result
-
-
-def _bound_memory(memory: Memory, arguments: dict) -> Memory:
-    goal = arguments.get("goal")
-    action = arguments.get("action")
-    if not goal or action in GOAL_ACTIONS:
-        return memory
-    from agent_memory.goals import memory_for
-
-    return memory_for(memory._path, goal)
 
 
 def _require(arguments: dict, *keys: str) -> None:
@@ -271,28 +149,21 @@ def _run_action(memory: Memory, arguments: dict) -> str:
             f"unknown action {action!r}; "
             f"expected one of: {', '.join(ACTIONS)}"
         )
-    if action == "goal_create":
-        from agent_memory.goals import bind_packet, create_goal, format_created, host_project
-
-        _require(arguments, "text")
-        record = create_goal(host_project(memory._path), arguments["text"])
-        return format_created(record, bind_packet(record["project"], record["id"]))
-    if action == "goal_list":
-        from agent_memory.goals import format_goal_list, host_project
-
-        return format_goal_list(host_project(memory._path))
-    if action == "goal_use":
-        from agent_memory.goals import bind_packet, host_project
-
-        _require(arguments, "id")
-        return bind_packet(host_project(memory._path), arguments["id"])
     if action == "save":
         _require(arguments, "text")
         payload = dict(arguments.get("payload") or {})
+        role = arguments.get("role")
+        if role:
+            payload["role"] = role
+        files = arguments.get("files")
+        if files:
+            payload["files"] = [str(f) for f in files if str(f).strip()]
+        if arguments.get("handoff"):
+            payload[HANDOFF_KEY] = True
         agent = arguments.get("agent")
         item_id = memory.save(
             arguments["text"],
-            payload,
+            payload or None,
             summary=bool(arguments.get("summary") or False),
             agent=agent,
         )
@@ -300,6 +171,7 @@ def _run_action(memory: Memory, arguments: dict) -> str:
     if action == "find":
         branch = None if arguments.get("all_branches") else "current"
         explicit = bool(arguments.get("ids"))
+        full = bool(arguments.get("full"))
         raw_k = arguments.get("limit") or arguments.get("k")
         k = int(raw_k) if raw_k is not None else (50 if explicit else FIND_DEFAULT_K)
         pool_k = k if explicit else max(k * 4, FIND_DEFAULT_K)
@@ -310,13 +182,14 @@ def _run_action(memory: Memory, arguments: dict) -> str:
             payload=arguments.get("payload"),
             k=pool_k,
             branch=branch,
+            _exclude_transcript=not explicit,
+            _keep_directives=full,
         )
-        full = bool(arguments.get("full"))
         if not explicit:
             items = [
                 item
                 for item in items
-                if not _transcript(item) or (full and item.payload.get("goal"))
+                if not _transcript(item) or (full and (is_goal(item) or is_guardrail(item)))
             ]
             covered_by = {}
             state_items = memory.state() if branch == "current" else []
@@ -337,10 +210,7 @@ def _run_action(memory: Memory, arguments: dict) -> str:
                 items = folded
             items = items[:k]
             if full and items and raw_k is None:
-                goal_item = next(
-                    (it for it in state_items if it.payload.get("goal") is True),
-                    None,
-                )
+                goal_item = active_goal(state_items)
                 if goal_item and all(it.id != goal_item.id for it in items):
                     items.append(goal_item)
         cover_ids = [
@@ -379,41 +249,24 @@ def _run_action(memory: Memory, arguments: dict) -> str:
             )
         targets = [raw] if isinstance(raw, str) else list(raw)
         hidden = []
-        for item_id in targets:
-            target = memory._resolve(item_id)
-            memory.delete(target)
-            hidden.append(target[:8])
+        with memory._lock():
+            resolved = [memory._resolve(item_id) for item_id in targets]
+            for target in resolved:
+                memory.delete(target)
+                hidden.append(target[:8])
         return "Deleted [" + "], [".join(hidden) + "]."
     if action == "history":
-        hist = memory.history()
-        return render_timeline(
-            hist,
-            full=bool(arguments.get("full")),
-            stale_ids=memory._stale_ids(hist),
-        )
-    if action == "open_questions":
-        if not (arguments.get("text") or "").strip():
-            closed = memory.close_questions(arguments.get("ids"))
-            if not closed:
-                return "No open questions."
-            shown = " ".join(f"[{item_id[:8]}]" for item_id in closed)
-            return f"Closed {shown}."
-        before = {item.id for item in memory.open_questions()}
-        item_id = memory.open_question(
-            arguments["text"],
-            depends_on=arguments.get("ids"),
-            agent=arguments.get("agent"),
-        )
-        if item_id in before:
-            return f"Open question [{item_id[:8]}] already open."
-        deps = "".join(f" [{d[:8]}]" for d in (arguments.get("ids") or []))
-        return f"Open question [{item_id[:8]}] added.{deps}"
+        with memory._read_operation():
+            hist = memory.history()
+            full = bool(arguments.get("full"))
+            visible, _ = timeline_items(hist, full=full)
+            return render_timeline(
+                hist,
+                full=full,
+                stale_ids=memory._stale_ids(visible),
+            )
     if action == "graph":
-        result = memory.graph()
-        if arguments.get("html"):
-            page = memory.export_html()
-            result += f"\n\nExplorable version written to {page}"
-        return result
+        return memory.graph()
     if action == "branch":
         _require(arguments, "id", "name", "label")
         before = memory._branch_name()

@@ -11,11 +11,6 @@
         "command": "/Users/dorianherle/Documents/Personal/agent_memory/.venv/bin/python -m agent_memory.cursor.hook --root /Users/dorianherle/Documents/Personal/agent_memory"
       }
     ],
-    "afterAgentResponse": [
-      {
-        "command": "/Users/dorianherle/Documents/Personal/agent_memory/.venv/bin/python -m agent_memory.cursor.hook --root /Users/dorianherle/Documents/Personal/agent_memory"
-      }
-    ],
     "subagentStart": [
       {
         "command": "/Users/dorianherle/Documents/Personal/agent_memory/.venv/bin/python -m agent_memory.cursor.hook --root /Users/dorianherle/Documents/Personal/agent_memory"

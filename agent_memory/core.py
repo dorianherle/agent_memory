@@ -7,49 +7,79 @@ import re
 import shutil
 import subprocess
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from threading import local
 from typing import Iterator
 
 from agent_memory.catalog import Catalog
 from agent_memory.git_ops import (
     ARCHIVE_PREFIX,
     FIELD_SEPARATOR,
-    GENERATED_STATE_FILES,
     HIDDEN_DIR,
     OPERATION_KEY,
     PAYLOAD_PREFIX,
-    RECORD_SEPARATOR,
+    FileHistory,
     ensure_exclude,
     head_file_history,
     parse_record,
+    read_branch_name,
+    read_commit_files,
+    read_head_refs,
     read_records,
     stale_files,
+    worktree_status,
 )
 from agent_memory.providers.base import EmbeddingProvider
 
 MARKER = "AGENT_MEMORY"
 LOCK_FILE = "AGENT_LOCK"
 INSPECT_FILE = "INSPECTING"
-OPEN_QUESTION_KEY = "open_question"
 GOAL_KEY = "goal"
+GUARDRAIL_KEY = "guardrail"
+HANDOFF_KEY = "handoff"
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
-_SMALL_TALK_RE = re.compile(
-    r"^(hi|hello|hey|yo|sup|howdy|good\s+(morning|afternoon|evening)|"
-    r"what'?s\s+up|how\s+are\s+you|how'?s\s+it\s+going|thanks|thank\s+you|thx|ok|okay|cool|great|nice)"
-    r"([!.,?\s]+(there|man|bro|team|agent|cursor|buddy|pal|folks|all|everyone|how\s+are\s+you|what'?s\s+up))*[!.,?\s]*$",
-    re.IGNORECASE,
+_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("grill_me", re.compile(r"^/agent_memory_grill_me(?:\s+(.*))?$", re.I | re.S)),
+    ("goal", re.compile(r"^(?:/agent_memory_goal\s+|goal\s*:\s*)(.+)$", re.I | re.S)),
+    (
+        "guardrail",
+        re.compile(
+            r"^(?:/agent_memory_guardrail\s+|(?:guardrail|guideline|constraint)\s*:\s*)(.+)$",
+            re.I | re.S,
+        ),
+    ),
+    ("handoff", re.compile(r"^(?:/agent_memory_save(?:\s+(.*))?|handoff\s*:\s*(.+))$", re.I | re.S)),
 )
-_STEERING_PROMPT_RE = re.compile(
-    r"(?:^|[.!?\n]\s*)(?:(?:please|wait|also|actually|btw|note)\b[,\s]*)*"
-    r"(?:constraint\s*:|requirement\s*:|rule\s*:|important\s*:|"
-    r"always\s+|never\s+|do\s+not\s+|don'?t\s+|must\s+not\s+|"
-    r"use\s+only\s+|avoid\s+|make\s+sure\s+|remember\s+to\s+|"
-    r"wait\s+also\s+|"
-    r"keep\s+the\s+[^\n]*\b(?:unchanged|compatible|intact|same)\b)",
-    re.IGNORECASE,
-)
+
+
+def parse_command(text: str) -> tuple[str | None, str]:
+    """Parse an explicit memory command or prefix. Ordinary prompts return (None, text)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None, ""
+    for kind, pattern in _COMMAND_PATTERNS:
+        match = pattern.match(cleaned)
+        if match:
+            groups = [g for g in match.groups() if g is not None]
+            body = groups[0].strip() if groups else ""
+            return kind, body
+    return None, cleaned
+
+
+def is_goal(item: MemoryItem) -> bool:
+    return item.payload.get(GOAL_KEY) is True or item.payload.get("role") == "goal"
+
+
+def is_guardrail(item: MemoryItem) -> bool:
+    return item.payload.get(GUARDRAIL_KEY) is True or item.payload.get("role") == "guardrail"
+
+
+def _norm_key(text: str) -> str:
+    return " ".join((text or "").split()).casefold()
 
 
 @dataclass
@@ -70,39 +100,27 @@ def split_state(items: list[MemoryItem]) -> tuple[list[MemoryItem], list[MemoryI
     return items[: last_summary + 1], items[last_summary + 1 :]
 
 
-def all_open_questions(items: list[MemoryItem]) -> list[MemoryItem]:
-    """Every live open-question entry, including same-text twins."""
-    return [item for item in items if item.payload.get(OPEN_QUESTION_KEY) is True]
+def active_goal(items: list[MemoryItem]) -> MemoryItem | None:
+    """Latest explicit goal on this branch."""
+    for item in reversed(items):
+        if is_goal(item):
+            return item
+    return None
 
 
-def question_key(text: str) -> str:
-    """Deterministic identity for an open question (case and spacing)."""
-    return " ".join((text or "").split()).casefold()
-
-
-def split_open_questions(items: list[MemoryItem]) -> list[MemoryItem]:
-    """Open questions for the packet: first-wins on the same question_key."""
+def active_guardrails(items: list[MemoryItem]) -> list[MemoryItem]:
+    """Active guardrails on this branch, newest first, deduplicated by text."""
     seen: set[str] = set()
-    unique: list[MemoryItem] = []
-    for item in all_open_questions(items):
-        key = question_key(item.message)
+    result: list[MemoryItem] = []
+    for item in reversed(items):
+        if not is_guardrail(item):
+            continue
+        key = _norm_key(item.message)
         if key in seen:
             continue
         seen.add(key)
-        unique.append(item)
-    return unique
-
-
-def split_goals(items: list[MemoryItem]) -> list[MemoryItem]:
-    """The original job. Marked goal=True, else the oldest user entry."""
-    marked = [
-        item for item in items
-        if item.payload.get(GOAL_KEY) is True or item.payload.get("role") == "goal"
-    ]
-    if marked:
-        return marked[:1]
-    users = [item for item in items if item.payload.get("user")]
-    return users[:1] if users else []
+        result.append(item)
+    return result
 
 
 class Memory:
@@ -116,9 +134,11 @@ class Memory:
         self._provider = provider
         self._search = None
         self._catalog = None
+        self._read_view: ContextVar = ContextVar("notebook_refs", default=None)
+        self._lock_state = local()
         self._last_tool_result = "Nothing yet."
         self._commit_files_cache: dict[str, set[str]] = {}
-        self._head_history_cache: tuple[str, dict[str, set[str]], set[str], dict[str, str]] | None = None
+        self._head_history_cache: FileHistory | None = None
         self._init()
 
     def close(self) -> None:
@@ -127,11 +147,17 @@ class Memory:
 
     def __enter__(self) -> Memory:
         return self
-
+    
     def __exit__(self, *args) -> None:
         self.close()
 
-    def _run(self, *args: str, check: bool = True) -> str:
+    def _run(
+        self,
+        *args: str,
+        check: bool = True,
+        input_data: bytes | None = None,
+        strip: bool = True,
+    ) -> str:
         command = [
             "git",
             f"--git-dir={self._git_dir}",
@@ -142,13 +168,14 @@ class Memory:
             command,
             cwd=self._path,
             capture_output=True,
+            input=input_data,
         )
         stdout = result.stdout.decode("utf-8")
         stderr = result.stderr.decode("utf-8")
         if check and result.returncode:
             detail = (stderr or stdout).strip()
             raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
-        return stdout.strip()
+        return stdout.strip() if strip else stdout
 
     def _init(self) -> None:
         self._path.mkdir(parents=True, exist_ok=True)
@@ -157,6 +184,7 @@ class Memory:
             (self._git_dir / MARKER).write_text("")
             self._run("config", "user.email", "agent@localhost")
             self._run("config", "user.name", "Agent Memory")
+            self._run("config", "gc.auto", "256")
 
         exclude = self._git_dir / "info" / "exclude"
         first_exclude = not exclude.exists()
@@ -167,40 +195,87 @@ class Memory:
 
     @contextmanager
     def _lock(self) -> Iterator[None]:
-        with open(self._git_dir / LOCK_FILE, "w") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+        if getattr(self._lock_state, "held", False):
             yield
+            return
+        with open(self._git_dir / LOCK_FILE, "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self._lock_state.held = True
+            try:
+                yield
+            finally:
+                self._lock_state.held = False
 
     def _branch_name(self) -> str:
-        return self._run("branch", "--show-current", check=False)
+        return read_branch_name(self._git_dir, self._run)
 
     def _home_branch(self) -> str:
-        """The current branch, or the branch to return to while inspecting."""
+        view = self._read_view.get()
+        if view is not None:
+            return view[0]
         marker = self.inspecting()
         if marker is not None:
             return marker["branch"]
         return self._branch_name()
 
     def _refs(self) -> dict[str, str]:
-        raw = self._run(
-            "for-each-ref",
-            "--format=%(refname:short)%00%(objectname)%02",
-            "refs/heads",
-        )
-        refs = {}
-        for record in raw.split(RECORD_SEPARATOR):
-            if record.strip():
-                name, tip = record.split(FIELD_SEPARATOR, 1)
-                refs[name.strip()] = tip.strip()
-        return refs
+        view = self._read_view.get()
+        if view is not None:
+            return view[1]
+        return self._read_refs()[1]
 
-    def _resolve(self, item_id: str) -> str:
+    def _read_refs(self) -> tuple[str, dict[str, str]]:
+        return read_head_refs(self._git_dir, self._run)
+
+    def _current_head(self) -> str:
+        view = self._read_view.get()
+        if view is not None:
+            branch, refs = view
+            if branch:
+                return refs.get(branch, "")
+        current, refs = self._read_refs()
+        if current:
+            return refs.get(current, "")
+        try:
+            raw = (self._git_dir / "HEAD").read_text(encoding="utf-8").strip()
+            if _HEX40_RE.match(raw):
+                return raw
+        except OSError:
+            pass
+        return self._run("rev-parse", "--verify", "HEAD", check=False)
+
+    @contextmanager
+    def _read_operation(self):
+        """Reuse branch metadata inside one synchronous read; file checks stay live."""
+        if self._read_view.get() is not None:
+            yield
+            return
+        current, refs = self._read_refs()
+        marker = self.inspecting()
+        branch = marker["branch"] if marker else current or self._branch_name()
+        self._sync_catalog(refs)
+        token = self._read_view.set((branch, refs))
+        try:
+            yield
+        finally:
+            self._read_view.reset(token)
+
+    def _resolve_maybe(self, item_id: str) -> str | None:
+        if not item_id:
+            return None
+        fast = self._catalog.resolve_prefix(item_id)
+        if fast is not None:
+            return fast
         resolved = self._run(
             "rev-parse",
             "--verify",
             f"{item_id}^{{commit}}",
             check=False,
         )
+        return resolved or None
+
+    def _resolve(self, item_id: str) -> str:
+        resolved = self._resolve_maybe(item_id)
         if not resolved:
             raise ValueError(f"unknown memory id {item_id!r}")
         return resolved
@@ -208,8 +283,11 @@ class Memory:
     def _parse_record(self, raw: str) -> dict:
         return parse_record(raw)
 
-    def _sync_catalog(self) -> None:
-        refs = self._refs()
+    def _sync_catalog(self, refs: dict[str, str] | None = None) -> None:
+        if self._read_view.get() is not None:
+            return
+        if refs is None:
+            refs = self._refs()
         known = self._catalog.known_refs()
         if refs == known:
             return
@@ -217,9 +295,18 @@ class Memory:
             tip for name, tip in refs.items()
             if known.get(name) != tip
         ]
-        records = read_records(self._run, changed_tips, list(known.values()))
-        self._catalog.add_memories(records)
+        old_tips = list(known.values())
+        records = read_records(self._run, changed_tips, old_tips)
+        touched = (
+            read_commit_files(self._run, changed_tips, old_tips)
+            if records
+            else None
+        )
+        self._catalog.add_memories(records, touched)
         self._catalog.update_refs(refs)
+        if touched:
+            for cid, paths in touched.items():
+                self._commit_files_cache[cid] = set(paths)
 
     def _row_item(self, row, score: float | None = None) -> MemoryItem:
         return MemoryItem(
@@ -249,7 +336,7 @@ class Memory:
         if self._provider is None and not os.getenv("AGENT_MEMORY_PROVIDER"):
             return
         row = self._catalog.get(item_id)
-        if row["kind"] != "delete":
+        if row and row["kind"] != "delete":
             try:
                 self._searcher().queue_document(
                     row["content_hash"],
@@ -269,26 +356,39 @@ class Memory:
         _snapshot: bool = True,
     ) -> str:
         from agent_memory.identity import DEFAULT_AGENT, ensure_agent_payload
-        from agent_memory.prompt import _goal, _steering
 
-        payload = payload or {}
+        payload = dict(payload or {})
         if OPERATION_KEY in payload:
             raise ValueError(f"{OPERATION_KEY!r} is reserved")
+        role = payload.pop("role", None)
+        if role == "goal":
+            payload[GOAL_KEY] = True
+        elif role == "guardrail":
+            payload[GUARDRAIL_KEY] = True
+        elif role == "handoff":
+            payload[HANDOFF_KEY] = True
+        elif role not in (None, "note"):
+            raise ValueError(f"unknown role {role!r}; expected note, handoff, goal, or guardrail")
+
+        if (is_goal_payload := payload.get(GOAL_KEY) is True) or payload.get(GUARDRAIL_KEY) is True:
+            if not (message or "").strip():
+                kind_label = "goal" if is_goal_payload else "guardrail"
+                raise ValueError(f"{kind_label} text is required")
+
         stored_payload = ensure_agent_payload(
             payload, agent=agent, default=DEFAULT_AGENT
         )
         if summary:
             allow_empty = True
             state = self.state()
-            goal = _goal(state)
-            steer = _steering(state, goal)
-            pinned = {entry.id for entry in (goal, steer) if entry}
+            goal = active_goal(state)
+            pinned_goal_id = goal.id if goal else None
             recent = [
                 item
                 for item in state
                 if "covers" not in item.payload
-                and item.payload.get(OPEN_QUESTION_KEY) is not True
-                and item.id not in pinned
+                and item.id != pinned_goal_id
+                and not is_guardrail(item)
             ]
             if recent:
                 stored_payload["covers"] = [item.id for item in recent]
@@ -302,17 +402,100 @@ class Memory:
                 raise RuntimeError("cannot save while inspecting; call inspect_done first")
             if _snapshot:
                 ensure_exclude(self._git_dir / "info" / "exclude", self._path, scan_nested=True)
-                if any((self._path / name).exists() for name in GENERATED_STATE_FILES):
-                    self._run("rm", "--cached", "--ignore-unmatch", "--", *GENERATED_STATE_FILES)
                 self._run("add", "-A")
             arguments = ["commit", "--cleanup=verbatim"]
             if allow_empty:
                 arguments.append("--allow-empty")
             self._run(*arguments, "-m", body)
-            item_id = self._run("rev-parse", "HEAD")
-            self._sync_catalog()
+            current, refs = self._read_refs()
+            item_id = (
+                refs.get(current, "")
+                if current
+                else self._current_head()
+            ) or self._run("rev-parse", "HEAD")
+            self._sync_catalog(refs)
         self._queue_embedding(item_id)
         return item_id
+
+    def set_goal(self, text: str, *, agent: str | None = None) -> str:
+        """Save or replace the active goal on this branch."""
+        from agent_memory.identity import USER_AGENT
+
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("goal text is required")
+        with self._lock():
+            current = active_goal(self.state())
+            if current and _norm_key(current.message) == _norm_key(cleaned):
+                return current.id
+            return self.save(cleaned, {GOAL_KEY: True, "user": True}, agent=agent or USER_AGENT)
+
+    def add_guardrail(self, text: str, *, agent: str | None = None) -> str:
+        """Save a pinned guardrail on this branch (deduplicated by text)."""
+        from agent_memory.identity import USER_AGENT
+
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("guardrail text is required")
+        with self._lock():
+            for existing in active_guardrails(self.state()):
+                if _norm_key(existing.message) == _norm_key(cleaned):
+                    return existing.id
+            return self.save(cleaned, {GUARDRAIL_KEY: True, "user": True}, agent=agent or USER_AGENT)
+
+    def capture_prompt(self, text: str, *, agent: str | None = None) -> str | None:
+        """Handle explicit /agent_memory_* or Goal:/Guardrail:/Handoff: prompts; ignore ordinary chat."""
+        from agent_memory.identity import USER_AGENT
+
+        kind, body = parse_command(text)
+        if not kind and not body:
+            return None
+        with self._lock():
+            if self.inspecting() is not None:
+                return None
+            if kind != "grill_me" and body:
+                self._remember_query(body)
+            if kind == "goal" and body:
+                return self.set_goal(body, agent=agent or USER_AGENT)
+            if kind == "guardrail" and body:
+                return self.add_guardrail(body, agent=agent or USER_AGENT)
+            if kind == "handoff" and body:
+                return self.save(body, {HANDOFF_KEY: True, "user": True}, agent=agent or USER_AGENT)
+            return None
+
+    ensure_goal = capture_prompt
+
+    def _remember_query(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if cleaned:
+            try:
+                (self._git_dir / "LAST_QUERY").write_text(cleaned, encoding="utf-8")
+            except OSError:
+                pass
+
+    def _active_query(self, items: list[MemoryItem] | None = None) -> str:
+        path = self._git_dir / "LAST_QUERY"
+        if path.exists():
+            try:
+                stored = path.read_text(encoding="utf-8").strip()
+                if stored:
+                    return stored
+            except OSError:
+                pass
+        if items:
+            goal = active_goal(items)
+            if goal and goal.message:
+                return goal.message
+        return ""
+
+    def dirty_files(self) -> list[str]:
+        """Working-tree files changed or added since the latest memory commit."""
+        if self.inspecting() is not None:
+            return []
+        head = self._current_head()
+        if not head:
+            return []
+        return worktree_status(self._run, head)[0]
 
     def find(
         self,
@@ -330,95 +513,109 @@ class Memory:
         dedupe: bool = True,
         recency_weight: float = 0.05,
         include_historical: bool = False,
+        _exclude_transcript: bool = False,
+        _keep_directives: bool = False,
+        _exclude_covered: bool = False,
+        _exclude_ids: set[str] | list[str] | None = None,
     ) -> list[MemoryItem]:
         if k < 1:
             raise ValueError("k must be at least 1")
-        self._sync_catalog()
-        branch_name = self._home_branch() if branch == "current" else branch
-        wanted = None
-        if ids is not None:
-            wanted = [ids] if isinstance(ids, str) else ids
-            wanted = [
-                self._run(
-                    "rev-parse", "--verify", f"{item}^{{commit}}", check=False
-                ) or item
-                for item in wanted
-            ]
-            if branch == "current" and branch_name and wanted:
-                reachable = self._catalog.select(
-                    branch=branch_name,
-                    ids=wanted,
-                    include_historical=True,
-                )
-                if len(reachable) < len(set(wanted)):
-                    branch_name = None
-
-        use_semantic = query is not None and (
-            self._provider is not None
-            or bool(os.getenv("AGENT_MEMORY_PROVIDER"))
-        )
-        if use_semantic:
-            try:
-                ranked = self._searcher().find(
-                    query=query,
-                    branch=branch_name,
-                    ids=wanted,
-                    text=text,
-                    payload=payload,
-                    since=since,
-                    until=until,
-                    k=k,
-                    hybrid=hybrid,
-                    dedupe=dedupe,
-                    recency_weight=recency_weight,
-                    include_historical=include_historical,
-                )
-                items = [self._row_item(row, score) for row, score in ranked]
-            except Exception:
-                use_semantic = False
-        if not use_semantic:
-            if query is not None:
-                items = self._fts_items(
-                    query,
-                    branch=branch_name,
-                    ids=wanted,
-                    text=text,
-                    payload=payload,
-                    since=since,
-                    until=until,
-                    include_historical=include_historical,
-                    k=k,
-                )
-            else:
-                rows = self._catalog.select(
-                    branch=branch_name,
-                    ids=wanted,
-                    text=text,
-                    payload=payload,
-                    since=since,
-                    until=until,
-                    include_historical=include_historical,
-                    limit=k,
-                )
-                items = [self._row_item(row) for row in rows]
-            if dedupe:
-                seen = set()
-                items = [
-                    item for item in items
-                    if not (item.message in seen or seen.add(item.message))
+        with self._read_operation():
+            branch_name = self._home_branch() if branch == "current" else branch
+            wanted = None
+            if ids is not None:
+                wanted = [ids] if isinstance(ids, str) else ids
+                wanted = [
+                    self._resolve_maybe(item) or item
+                    for item in wanted
                 ]
+                if branch == "current" and branch_name and wanted:
+                    reachable = self._catalog.select(
+                        branch=branch_name,
+                        ids=wanted,
+                        include_historical=True,
+                    )
+                    if len(reachable) < len(set(wanted)):
+                        branch_name = None
 
-        if max_tokens is not None:
-            selected = []
-            used = 0
-            for item in items:
-                tokens = max(1, (len(item.message) + 3) // 4)
-                if used + tokens > max_tokens:
-                    continue
-                selected.append(item)
-                used += tokens
-            items = selected
-        return items
+            use_semantic = query is not None and (
+                self._provider is not None
+                or bool(os.getenv("AGENT_MEMORY_PROVIDER"))
+            )
+            if use_semantic:
+                try:
+                    ranked = self._searcher().find(
+                        query=query,
+                        branch=branch_name,
+                        ids=wanted,
+                        text=text,
+                        payload=payload,
+                        since=since,
+                        until=until,
+                        k=k,
+                        hybrid=hybrid,
+                        dedupe=dedupe,
+                        recency_weight=recency_weight,
+                        include_historical=include_historical,
+                        exclude_transcript=_exclude_transcript,
+                        keep_directives=_keep_directives,
+                        exclude_covered=_exclude_covered,
+                        exclude_ids=_exclude_ids,
+                    )
+                    items = [self._row_item(row, score) for row, score in ranked]
+                except Exception:
+                    use_semantic = False
+            if not use_semantic:
+                if query is not None:
+                    items = self._fts_items(
+                        query,
+                        branch=branch_name,
+                        ids=wanted,
+                        text=text,
+                        payload=payload,
+                        since=since,
+                        until=until,
+                        include_historical=include_historical,
+                        exclude_transcript=_exclude_transcript,
+                        keep_directives=_keep_directives,
+                        exclude_covered=_exclude_covered,
+                        exclude_ids=_exclude_ids,
+                        k=k,
+                    )
+                else:
+                    rows = self._catalog.select(
+                        branch=branch_name,
+                        ids=wanted,
+                        text=text,
+                        payload=payload,
+                        since=since,
+                        until=until,
+                        include_historical=include_historical,
+                        exclude_transcript=_exclude_transcript,
+                        keep_directives=_keep_directives,
+                        exclude_covered=_exclude_covered,
+                        exclude_ids=_exclude_ids,
+                        limit=k,
+                    )
+                    items = [self._row_item(row) for row in rows]
+                if dedupe:
+                    seen = set()
+                    items = [
+                        item for item in items
+                        if not (item.message in seen or seen.add(item.message))
+                    ]
+
+            if max_tokens is not None:
+                selected = []
+                used = 0
+                for item in items:
+                    tokens = max(1, (len(item.message) + 3) // 4)
+                    if used + tokens > max_tokens:
+                        continue
+                    selected.append(item)
+                    used += tokens
+                items = selected
+            return items
 
     def _fts_items(
         self,
@@ -431,6 +628,10 @@ class Memory:
         since: datetime | None,
         until: datetime | None,
         include_historical: bool,
+        exclude_transcript: bool = False,
+        keep_directives: bool = False,
+        exclude_covered: bool = False,
+        exclude_ids: set[str] | list[str] | None = None,
         k: int,
     ) -> list[MemoryItem]:
         rows = self._catalog.select(
@@ -441,6 +642,10 @@ class Memory:
             since=since,
             until=until,
             include_historical=include_historical,
+            exclude_transcript=exclude_transcript,
+            keep_directives=keep_directives,
+            exclude_covered=exclude_covered,
+            exclude_ids=exclude_ids,
             fts_query=query,
             limit=max(k * 4, 16),
         )
@@ -450,372 +655,206 @@ class Memory:
         ]
 
     def state(self) -> list[MemoryItem]:
-        self._sync_catalog()
-        rows = self._catalog.state(self._home_branch())
-        return [self._row_item(row) for row in rows]
+        with self._read_operation():
+            rows = self._catalog.state(self._home_branch())
+            return [self._row_item(row) for row in rows]
 
     def history(self) -> list[MemoryItem]:
         """Every entry on the current branch, oldest first, folded or not."""
-        self._sync_catalog()
-        rows = self._catalog.select(branch=self._home_branch())
-        return [self._row_item(row) for row in reversed(rows)]
-
-    def export_html(self, path: str | Path | None = None) -> Path:
-        """Write an explorable HTML page of the whole store and return it."""
-        from agent_memory.viz import export_html
-
-        return export_html(self, path)
-
-    def graph_data(self) -> dict:
-        """Structured graph ``{nodes, edges, kinds, branches, agents}``."""
-        from agent_memory.viz import graph_data
-
-        return graph_data(self)
-
-    def write_live_html(
-        self,
-        path: str | Path | None = None,
-        *,
-        force_shell: bool = False,
-    ) -> Path:
-        """Write / refresh the self-updating browser HTML live monitor."""
-        from agent_memory.live_html import write_live_html
-
-        return write_live_html(self, path, force_shell=force_shell)
+        with self._read_operation():
+            rows = self._catalog.select(branch=self._home_branch())
+            return [self._row_item(row) for row in reversed(rows)]
 
     def graph(self) -> str:
-        """An ASCII graph of every branch and entry, newest first."""
         from agent_memory.prompt import _subject
 
-        self._sync_catalog()
-        raw = self._run(
-            "log", "--graph", "--all", "--format=%H%x00%D", check=False
-        )
-        lines = []
-        for line in raw.splitlines():
-            if FIELD_SEPARATOR not in line:
-                lines.append(line)
-                continue
-            left, refs = line.split(FIELD_SEPARATOR, 1)
-            prefix, sha = left[:-40], left[-40:]
-            row = self._catalog.get(sha)
-            text = f"{prefix}{_subject(self._row_item(row))}"
-            if refs.strip():
-                text += f" ({refs.strip()})"
-            lines.append(text)
-        return "\n".join(lines) or "Nothing saved yet."
+        with self._read_operation():
+            raw = self._run(
+                "log", "--graph", "--branches",
+                "--format=%H%x00%D", check=False
+            )
+            raw_lines = raw.splitlines()
+            shas = [
+                line.split(FIELD_SEPARATOR, 1)[0][-40:]
+                for line in raw_lines
+                if FIELD_SEPARATOR in line
+            ]
+            rows_by_id = self._catalog.get_many(shas)
+            lines = []
+            for line in raw_lines:
+                if FIELD_SEPARATOR not in line:
+                    lines.append(line)
+                    continue
+                left, refs = line.split(FIELD_SEPARATOR, 1)
+                prefix, sha = left[:-40], left[-40:]
+                row = rows_by_id.get(sha) or self._catalog.get(sha)
+                text = f"{prefix}{_subject(self._row_item(row))}"
+                if refs.strip():
+                    text += f" ({refs.strip()})"
+                lines.append(text)
+            return "\n".join(lines) or "Nothing saved yet."
 
     def branches(self) -> list[dict]:
-        """Every branch with its name, tip entry and whether it is current."""
-        self._sync_catalog()
-        current = self._home_branch()
-        result = []
-        for name, tip in sorted(self._refs().items()):
-            row = self._catalog.get(tip)
-            result.append(
+        with self._read_operation():
+            current = self._home_branch()
+            refs = sorted(self._refs().items())
+            rows_by_id = self._catalog.get_many([tip for _, tip in refs])
+            return [
                 {
                     "name": name,
-                    "item": self._row_item(row),
+                    "item": self._row_item(rows_by_id[tip]),
                     "current": name == current,
                 }
-            )
-        return result
-
-    def save_user(
-        self,
-        text: str,
-        *,
-        agent: str | None = None,
-        _has_goal: bool | None = None,
-    ) -> str | None:
-        """Record the user's own words as an entry."""
-        from agent_memory.identity import USER_AGENT
-
-        if self.inspecting() is not None:
-            return None
-        text = text.strip()
-        if not text:
-            return None
-        self._remember_query(text)
-        latest = self.find(payload={"user": True}, k=1)
-        if latest and latest[0].message == text:
-            return None
-        has_goal = bool(split_goals(self.state())) if _has_goal is None else _has_goal
-        payload = {"user": True}
-        if not has_goal:
-            payload[GOAL_KEY] = True
-        return self.save(
-            text,
-            payload,
-            agent=agent or USER_AGENT,
-        )
-
-    def _remember_query(self, text: str) -> None:
-        cleaned = (text or "").strip()
-        if cleaned and not _SMALL_TALK_RE.match(cleaned):
-            try:
-                (self._git_dir / "LAST_QUERY").write_text(cleaned, encoding="utf-8")
-            except OSError:
-                pass
-
-    def _active_query(self, items: list[MemoryItem]) -> str:
-        from agent_memory.prompt import _latest_user_text
-
-        path = self._git_dir / "LAST_QUERY"
-        if path.exists():
-            try:
-                stored = path.read_text(encoding="utf-8").strip()
-                if stored:
-                    return stored
-            except OSError:
-                pass
-        return _latest_user_text(items)
-
-    def ensure_goal(self, text: str, *, agent: str | None = None) -> str | None:
-        """Create the initial goal from the first request, but no chat log."""
-        cleaned = (text or "").strip()
-        if not cleaned:
-            return None
-        has_goal = bool(split_goals(self.state()))
-        if has_goal and not _STEERING_PROMPT_RE.search(cleaned):
-            self._remember_query(cleaned)
-            return None
-        return self.save_user(cleaned, agent=agent, _has_goal=has_goal)
-
-    def auto_save(
-        self,
-        text: str,
-        *,
-        agent: str | None = None,
-    ) -> str | None:
-        """Runtime durability save for a finished agent turn."""
-        from agent_memory.identity import DEFAULT_AGENT, resolve_agent
-
-        text = text.strip()
-        if not text or self.inspecting() is not None:
-            return None
-        who = resolve_agent(agent)
-        state = self.state()
-        if state:
-            last = state[-1]
-            if (
-                last.message == text
-                and last.payload.get("auto")
-                and last.payload.get("agent", DEFAULT_AGENT) == who
-            ):
-                return None
-        return self.save(text, {"auto": True}, agent=who)
+                for name, tip in refs
+                if tip in rows_by_id
+            ]
 
     def summarize(self, text: str, *, agent: str | None = None) -> str:
-        """Fold Recent behind one line. Model-owned compaction."""
+        """Fold recent work notes behind one summary commit."""
         return self.save(text, summary=True, agent=agent)
 
-    def open_question(
-        self,
-        text: str,
-        depends_on: list[str] | None = None,
-        *,
-        agent: str | None = None,
-    ) -> str:
-        """Add an open question (and the notes it stands on)."""
-        if self.inspecting() is not None:
-            raise RuntimeError(
-                "cannot save while inspecting; call inspect_done first"
-            )
-        text = text.strip()
-        if not text:
-            raise ValueError("text required; use close_questions to clear")
-        key = question_key(text)
-        for existing in self.open_questions():
-            if question_key(existing.message) == key:
-                return existing.id
-        payload: dict = {OPEN_QUESTION_KEY: True}
-        resolved = [self._resolve(item_id) for item_id in depends_on or []]
-        if resolved:
-            payload["depends_on"] = resolved
-        return self.save(text, payload, allow_empty=True, agent=agent)
-
-    def open_questions(self) -> list[MemoryItem]:
-        """Live open questions on this branch."""
-        return split_open_questions(self.state())
-
-    def close_questions(self, ids: list[str] | None = None) -> list[str]:
-        """Close listed open questions, or all of them. Returns closed ids."""
-        raw = all_open_questions(self.state())
-        current = {item.id: item for item in raw}
-        if ids:
-            chosen = [self._resolve(item_id) for item_id in ids]
-            bad = next((target for target in chosen if target not in current), None)
-            if bad:
-                raise ValueError(f"not an open question: {bad[:8]}")
-            keys = {question_key(current[target].message) for target in chosen}
-            targets = [
-                item.id for item in raw if question_key(item.message) in keys
-            ]
-        else:
-            targets = list(current)
-        closed = []
-        for target in targets:
-            self.save(
-                "Closed open question",
-                {},
-                allow_empty=True,
-                _operation={"operation": "delete", "target": target},
-                _snapshot=False,
-            )
-            closed.append(target)
-        return closed
+    def _committed_files_many(self, item_ids: list[str]) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = {}
+        missing: list[str] = []
+        for cid in item_ids:
+            cached = self._commit_files_cache.get(cid)
+            if cached is not None:
+                result[cid] = cached
+            else:
+                missing.append(cid)
+        if missing:
+            from_db = self._catalog.committed_files_many(missing)
+            known_rows = self._catalog.get_many(missing)
+            for cid in missing:
+                if cid in known_rows:
+                    files = from_db.get(cid, set())
+                else:
+                    names = self._run(
+                        "show", "--pretty=format:", "--name-only", cid, check=False
+                    )
+                    files = {
+                        name.strip() for name in names.splitlines() if name.strip()
+                    }
+                self._commit_files_cache[cid] = files
+                result[cid] = files
+        return result
 
     def _committed_files(self, item_id: str) -> set[str]:
-        cached = self._commit_files_cache.get(item_id)
-        if cached is not None:
-            return cached
-        names = self._run(
-            "show", "--pretty=format:", "--name-only", item_id, check=False
-        )
-        files = {name.strip() for name in names.splitlines() if name.strip()}
-        self._commit_files_cache[item_id] = files
-        return files
+        return self._committed_files_many([item_id])[item_id]
 
-    def _head_file_history(
-        self, head: str
-    ) -> tuple[dict[str, set[str]], set[str], dict[str, str]]:
+    def _head_file_history(self, head: str) -> FileHistory:
         cached = self._head_history_cache
-        if cached is not None and cached[0] == head:
-            return cached[1], cached[2], cached[3]
-        changed_commits, known_files, unique_basenames = head_file_history(
-            self._run, head, self._commit_files_cache
-        )
-        self._head_history_cache = (
-            head,
-            changed_commits,
-            known_files,
-            unique_basenames,
-        )
-        return changed_commits, known_files, unique_basenames
+        if cached is not None and cached.head == head:
+            return cached
+        history = self._catalog.file_history(head)
+        if history is None:
+            history = head_file_history(
+                self._run, head, self._commit_files_cache
+            )
+        self._head_history_cache = history
+        return history
 
-    def _stale_files(self, items: list[MemoryItem]) -> dict[str, list[str]]:
-        return stale_files(self, items)
+    def _stale_files(
+        self,
+        items: list[MemoryItem],
+        *,
+        status: tuple[list[str], set[str], set[str]] | None = None,
+    ) -> dict[str, list[str]]:
+        return stale_files(self, items, status=status)
 
-    def _stale_ids(self, items: list[MemoryItem]) -> set[str]:
-        return set(self._stale_files(items))
+    def _stale_ids(
+        self,
+        items: list[MemoryItem],
+        *,
+        status: tuple[list[str], set[str], set[str]] | None = None,
+    ) -> set[str]:
+        return set(self._stale_files(items, status=status))
 
     def _packet_context(
         self,
         items: list[MemoryItem],
         question: str | None = None,
     ) -> tuple[str, list[MemoryItem], list[MemoryItem]]:
-        from agent_memory.prompt import _goal, _handoff, _steering
+        from agent_memory.prompt import _handoff
 
         active_q = self._active_query(items)
         query = (question or "").strip() or active_q
         related = self.related_notes(query, _state=items) if query else []
         if not related and active_q and active_q != query:
             related = self.related_notes(active_q, _state=items)
-        goal = _goal(items)
+        goal = active_goal(items)
         handoff = _handoff(items)
-        candidates = [
-            entry for entry in (goal, _steering(items, goal), handoff) if entry
-        ]
-        candidates += split_open_questions(items)[:8] + related
+        candidates = [entry for entry in (goal, handoff) if entry]
+        candidates += active_guardrails(items) + related
         return query, related, candidates
 
-    def prompt_payload(self) -> dict:
-        """Current prompt: compact injected text plus full-body sections."""
-        from agent_memory.prompt import (
-            RECENT_CAP,
-            current_prompt,
-            render,
-            render_packet,
-        )
-
-        items = self.state()
-        branches = self.branches()
-        inspecting = self.inspecting()
-        _, recent = split_state(items)
-        hide = {item.id for item in all_open_questions(items)}
-        recent_slice = [item for item in recent if item.id not in hide][-RECENT_CAP:]
-        query, related, packet_candidates = self._packet_context(items)
-        stale_ids = self._stale_ids(recent_slice + packet_candidates)
-        payload = current_prompt(items, stale_ids=stale_ids)
-        payload["injected"] = render(
-            items,
-            branches,
-            inspecting,
-            compact=True,
-            stale_ids=stale_ids,
-        )
-        payload["packet"] = render_packet(
-            items,
-            related,
-            branches,
-            inspecting,
-            query=query,
-            stale_ids=stale_ids,
-        )
-        return payload
-
-    def render_state(self) -> str:
-        """Compact MEMORY STATE for SDK / tests (Goal, Steering, Recent)."""
-        return self.prompt_payload()["injected"]
-
-    def related_notes(self, question: str, *, k: int | None = None, _state=None) -> list:
-        """Work notes matching the question via FTS. Skips transcript, folded items, and Goal."""
-        from agent_memory.prompt import (
-            RELATED_CAP,
-            _goal,
-            _handoff,
-            _transcript,
-        )
+    def related_notes(
+        self,
+        question: str,
+        *,
+        k: int | None = None,
+        _state: list[MemoryItem] | None = None,
+    ) -> list[MemoryItem]:
+        """Work notes matching the question via FTS/hybrid search."""
+        from agent_memory.prompt import RELATED_CAP, _handoff
 
         question = (question or "").strip()
         if not question:
             return []
         cap = RELATED_CAP if k is None else k
-        state = self.state() if _state is None else _state
-        active_ids = {item.id for item in state}
-        skip = {item.id for item in (_goal(state), _handoff(state)) if item} | {
-            item.id for item in state if item.payload.get("handoff")
-        }
-        limit = max(cap * 3, 8)
-        while True:
-            items = self.find(query=question, k=limit, branch="current")
-            related = [
-                item
-                for item in items
-                if item.id in active_ids
-                and item.id not in skip
-                and not _transcript(item)
-            ]
-            if len(related) >= cap or len(items) < limit:
-                return related[:cap]
-            limit *= 2
+        with self._read_operation():
+            state = self.state() if _state is None else _state
+            if not state:
+                return []
+            goal = active_goal(state)
+            handoff = _handoff(state)
+            skip = {item.id for item in (goal, handoff) if item} | {
+                item.id
+                for item in state
+                if item.payload.get(HANDOFF_KEY) or is_goal(item) or is_guardrail(item)
+            }
+            items = self.find(
+                query=question,
+                k=cap,
+                branch="current",
+                _exclude_transcript=True,
+                _exclude_covered=True,
+                _exclude_ids=skip,
+            )
+            return items[:cap]
 
     def render_packet(self, question: str | None = None, *, max_chars: int = 1200) -> str:
-        """Goal / Handoff / questions / Related for this question."""
+        """Render the bounded 4-section state packet (Goal, Guardrails, Handoff, Related)."""
         from agent_memory.prompt import render_packet
 
-        items = self.state()
-        query, related, candidates = self._packet_context(items, question)
-        return render_packet(
-            items,
-            related,
-            self.branches(),
-            self.inspecting(),
-            query=query,
-            stale_ids=self._stale_ids(candidates),
-            max_chars=max_chars,
-        )
+        with self._read_operation():
+            items = self.state()
+            inspecting = self.inspecting()
+            query, related, candidates = self._packet_context(items, question)
+            head = self._current_head() if (items and not inspecting) else ""
+            status = (
+                worktree_status(self._run, head)
+                if head
+                else ([], set(), set())
+            )
+            return render_packet(
+                items,
+                related,
+                self.branches(),
+                inspecting,
+                query=query,
+                stale_ids=self._stale_ids(candidates, status=status),
+                dirty_files=status[0],
+                max_chars=max_chars,
+            )
 
     @property
     def tools(self) -> list[dict]:
-        """OpenAI-style tool schema: pass as `tools=` (plus your own)."""
         from agent_memory.tools import MEMORY_TOOLS
 
         return MEMORY_TOOLS
 
     def call(self, name_or_args, arguments: dict | None = None) -> str:
-        """Run a memory tool call from the model."""
         from agent_memory.tools import call_tool
 
         if arguments is None:
@@ -824,36 +863,22 @@ class Memory:
 
     def messages(self, prompt: str) -> list[dict[str, str]]:
         """Build the system + user messages for one agent turn."""
-        from agent_memory.prompt import MEMORY_INSTRUCTIONS
+        from agent_memory.prompt import GRILL_ME_INSTRUCTIONS, MEMORY_INSTRUCTIONS
 
-        self.ensure_goal(prompt)
+        kind, _ = parse_command(prompt)
+        self.capture_prompt(prompt)
         state_text = self.render_packet(prompt)
-        content = "\n\n".join(
-            [
-                prompt.strip(),
-                f"MEMORY STATE\n{state_text}",
-                f"LAST TOOL RESULT\n{self._last_tool_result}",
-            ]
-        )
+        parts = [prompt.strip()]
+        if kind == "grill_me":
+            parts.append(GRILL_ME_INSTRUCTIONS)
+        if state_text:
+            parts.append(f"MEMORY STATE\n{state_text}")
+        if self._last_tool_result != "Nothing yet.":
+            parts.append(f"LAST TOOL RESULT\n{self._last_tool_result}")
         return [
             {"role": "system", "content": MEMORY_INSTRUCTIONS},
-            {"role": "user", "content": content},
+            {"role": "user", "content": "\n\n".join(parts)},
         ]
-
-    def supersede(
-        self,
-        old_id: str,
-        message: str,
-        payload: dict | None = None,
-    ) -> str:
-        target = self._resolve(old_id)
-        replacement = dict(payload or {})
-        return self.save(
-            message,
-            replacement,
-            allow_empty=True,
-            _operation={"operation": "supersede", "target": target},
-        )
 
     def delete(self, item_id: str) -> str:
         target = self._resolve(item_id)
@@ -865,21 +890,6 @@ class Memory:
             _snapshot=False,
         )
 
-    @contextmanager
-    def revisit(self, id: str) -> Iterator[MemoryItem]:
-        with self._lock():
-            item = self._item(id)
-            branch = self._branch_name()
-            if not branch:
-                raise RuntimeError("cannot revisit while already revisiting")
-            if self._run("status", "--porcelain", check=False):
-                raise RuntimeError("save current changes before revisiting")
-            self._run("checkout", "--detach", item.id)
-            try:
-                yield item
-            finally:
-                self._run("checkout", branch)
-
     def branch(self, base_id: str, name: str, summary: str) -> Memory:
         """Save the current line's summary, then restore the requested snapshot."""
         if self.inspecting() is not None:
@@ -889,7 +899,7 @@ class Memory:
         text = (summary or "").strip()
         if not text:
             raise ValueError("branch requires a summary")
-        commit_id = self._resolve(base_id)
+        commit_id = self._item(base_id).id
         if self._run("status", "--porcelain", check=False):
             raise RuntimeError("save current changes before branching")
         self.save(text, summary=True, _snapshot=False)
@@ -908,7 +918,6 @@ class Memory:
         return self
 
     def inspecting(self) -> dict | None:
-        """The inspect marker ({'branch': ..., 'id': ...}) or None."""
         path = self._git_dir / INSPECT_FILE
         if path.exists():
             return json.loads(path.read_text())
@@ -941,6 +950,8 @@ class Memory:
 
     def clear(self, archive: bool = True) -> None:
         self._search = None
+        self._commit_files_cache.clear()
+        self._head_history_cache = None
         self._catalog.close()
         self._catalog = None
         with self._lock():

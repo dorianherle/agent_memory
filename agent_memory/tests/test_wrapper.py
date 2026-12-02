@@ -98,7 +98,7 @@ class TestWrapper(MemoryTestCase):
         self.assertEqual(len(fake.requests), 2)
         self.assertEqual(
             [item.message for item in self.memory.state()],
-            ["Investigate.", "Read the file"],
+            ["Read the file"],
         )
 
         first = fake.requests[0]
@@ -111,16 +111,12 @@ class TestWrapper(MemoryTestCase):
             [
                 "save",
                 "find",
-                "delete",
                 "history",
-                "graph",
+                "delete",
                 "branch",
                 "inspect",
                 "inspect_done",
-                "open_questions",
-                "goal_create",
-                "goal_list",
-                "goal_use",
+                "graph",
             ],
         )
 
@@ -236,7 +232,7 @@ class TestWrapper(MemoryTestCase):
         self.assertEqual(len(fake.requests), 2)
         self.assertEqual(
             [item.message for item in self.memory.state()],
-            ["I moved. Remember this.", "Moved to Neuchatel"],
+            ["Moved to Neuchatel"],
         )
         self.assertTrue(fake.requests[1]["stream"])
         self.assertTrue(
@@ -290,13 +286,19 @@ class TestWrapper(MemoryTestCase):
         self.assertTrue(fake.entered)
         self.assertTrue(fake.exited)
 
-    def test_openai_only_uses_first_user_message_as_goal(self):
-        fake = FakeClient([reply(content="Done."), reply(content="Again.")])
+    def test_openai_saves_only_explicit_goal_and_guardrail_prompts(self):
+        fake = FakeClient([reply(content="Done."), reply(content="Saved."), reply(content="Again.")])
         client = wrap(fake, self.memory)
 
         client.chat.completions.create(
             model="gpt-5",
             messages=[{"role": "user", "content": "Investigate."}],
+        )
+        self.assertEqual(self.memory.state(), [])
+
+        client.chat.completions.create(
+            model="gpt-5",
+            messages=[{"role": "user", "content": "/agent_memory_goal Fix double charge"}],
         )
         client.chat.completions.create(
             model="gpt-5",
@@ -304,13 +306,13 @@ class TestWrapper(MemoryTestCase):
         )
 
         users = self.memory.find(payload={"user": True}, k=10)
-        self.assertEqual([item.message for item in users], ["Investigate."])
+        self.assertEqual([item.message for item in users], ["Fix double charge"])
 
-    def test_cursor_send_saves_user_message(self):
+    def test_cursor_send_captures_explicit_goal(self):
         fake = FakeAgent()
         agent = wrap(fake, self.memory)
 
-        agent.send("Fix the bug")
+        agent.send("/agent_memory_goal Fix the bug")
 
         users = self.memory.find(payload={"user": True}, k=10)
         self.assertEqual(users[0].message, "Fix the bug")
@@ -467,36 +469,13 @@ class TestWrapper(MemoryTestCase):
             },
         )
 
-        result = call_tool(
-            self.memory, "memory", {"action": "graph", "html": False}
-        )
+        result = call_tool(self.memory, "memory", {"action": "graph"})
 
         self.assertIn("* ", result)
         self.assertIn("Summary: second was a dead end", result)
         self.assertIn("main", result)
         self.assertIn("HEAD -> retry", result)
         self.assertIn(f"[{first[:8]}] @agent first", result)
-        self.assertNotIn("graph.html", result)
-
-        result = call_tool(
-            self.memory, "memory", {"action": "graph", "html": True}
-        )
-        self.assertIn("Explorable version written to", result)
-        self.assertIn("graph.html", result)
-
-    def test_export_html(self):
-        first = self.save("first")
-        self.save("second")
-        summary = self.memory.save("did both", summary=True)
-
-        page = self.memory.export_html()
-
-        text = page.read_text()
-        self.assertEqual(page.name, "graph.html")
-        self.assertIn(first[:8], text)
-        self.assertIn(summary[:8], text)
-        self.assertIn("vis-network", text)
-        self.assertIn("you are here", text)
 
     def test_call_tool_inspect_round_trip(self):
         from agent_memory import call_tool
@@ -539,14 +518,14 @@ class TestHandoffPersistence(MemoryTestCase):
         wrapped.chat.completions.create(messages=[{"role": "user", "content": "Repair retry"}])
         reader = Memory(self.path)
         self.assertNotIn("Next: pytest tests/test_retry.py", reader.render_packet())
-        self.assertEqual([item.message for item in reader.state()], ["Repair retry"])
+        self.assertEqual(reader.state(), [])
         reader._catalog.close()
 
     def test_completed_stream_is_not_promoted_to_memory(self):
         wrapped = wrap(FakeClient([[chunk("Patch ready\n"), chunk("Next: pytest retry.py")]]), self.memory)
         list(wrapped.chat.completions.create(messages=[{"role": "user", "content": "Repair retry"}], stream=True))
         self.assertNotIn("Next: pytest retry.py", self.memory.render_packet())
-        self.assertEqual([item.message for item in self.memory.state()], ["Repair retry"])
+        self.assertEqual(self.memory.state(), [])
 
     def test_interrupted_stream_is_not_saved_as_completed(self):
         def broken():

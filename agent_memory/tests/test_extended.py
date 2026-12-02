@@ -81,12 +81,6 @@ class TestExtendedMemory(MemoryTestCase):
         historical = self.memory.find(ids=item_id, include_historical=True)
         self.assertEqual(historical[0].id, item_id)
 
-    def test_supersede_hides_target(self):
-        old_id = self.save("old")
-        new_id = self.memory.supersede(old_id, "correct")
-        self.assertEqual(self.memory.find(ids=old_id), [])
-        self.assertEqual(self.memory.find(ids=new_id)[0].message, "correct")
-
     def test_delete_is_branch_scoped(self):
         old_id = self.save("shared")
         self.memory.branch(old_id, "keep", summary="isolate delete")
@@ -109,14 +103,6 @@ class TestExtendedMemory(MemoryTestCase):
         self.memory._run("checkout", "main")
         self.memory._run("branch", "-D", "temporary")
         self.assertEqual(self.memory.find(ids=side_id, branch=None), [])
-
-    def test_supersede_payload_does_not_expose_internal_fields(self):
-        old_id = self.save("old")
-        new_id = self.memory.supersede(old_id, "new", {"kind": "fact"})
-        self.assertEqual(
-            self.memory.find(ids=new_id)[0].payload,
-            {"kind": "fact", "agent": "agent"},
-        )
 
     def test_negative_k_is_rejected(self):
         self.save("first")

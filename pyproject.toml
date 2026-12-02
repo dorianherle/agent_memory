@@ -35,9 +35,6 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["agent_memory"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"agent_memory/live_shell.html" = "agent_memory/live_shell.html"
-
 [tool.pytest.ini_options]
 testpaths = ["agent_memory/tests"]
 

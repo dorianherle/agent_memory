@@ -10,6 +10,7 @@ from typing import Iterable, TypeVar
 import numpy
 
 T = TypeVar("T")
+_QUERY_CACHE_DB_CAP = 512
 
 
 def locked(method):
@@ -69,7 +70,7 @@ class VectorStoreMixin:
     ) -> numpy.ndarray | None:
         row = self.connection.execute(
             """
-            SELECT dimensions, vector FROM embeddings
+            SELECT vector FROM embeddings
             WHERE provider = ? AND purpose = ? AND input_hash = ?
             """,
             (provider, purpose, digest),
@@ -83,25 +84,49 @@ class VectorStoreMixin:
         purpose: str,
         values: list[tuple[str, str, list[float]]],
     ) -> None:
+        if not values:
+            return
+        rows_to_insert = []
+        jobs_to_delete = []
+        for digest, _text, vector in values:
+            dimensions, raw = vector_bytes(vector)
+            rows_to_insert.append((provider, purpose, digest, "", dimensions, raw))
+            jobs_to_delete.append((provider, purpose, digest, self.owner))
         with self.connection:
-            for digest, text, vector in values:
-                dimensions, raw = vector_bytes(vector)
-                self.connection.execute(
-                    """
-                    INSERT OR IGNORE INTO embeddings(
-                        provider, purpose, input_hash, text, dimensions, vector
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (provider, purpose, digest, text, dimensions, raw),
-                )
-                self.connection.execute(
-                    """
-                    DELETE FROM embedding_jobs
-                    WHERE provider = ? AND purpose = ? AND input_hash = ?
-                      AND owner = ?
-                    """,
-                    (provider, purpose, digest, self.owner),
-                )
+            self.connection.executemany(
+                """
+                INSERT OR IGNORE INTO embeddings(
+                    provider, purpose, input_hash, text, dimensions, vector
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+            self.connection.executemany(
+                """
+                DELETE FROM embedding_jobs
+                WHERE provider = ? AND purpose = ? AND input_hash = ?
+                  AND owner = ?
+                """,
+                jobs_to_delete,
+            )
+            if purpose == "query":
+                count = self.connection.execute(
+                    "SELECT COUNT(*) FROM embeddings WHERE provider = ? AND purpose = 'query'",
+                    (provider,),
+                ).fetchone()[0]
+                if count > _QUERY_CACHE_DB_CAP + 64:
+                    self.connection.execute(
+                        """
+                        DELETE FROM embeddings
+                        WHERE provider = ? AND purpose = 'query'
+                          AND rowid NOT IN (
+                              SELECT rowid FROM embeddings
+                              WHERE provider = ? AND purpose = 'query'
+                              ORDER BY rowid DESC LIMIT ?
+                          )
+                        """,
+                        (provider, provider, _QUERY_CACHE_DB_CAP),
+                    )
 
     @locked
     def queue_embeddings(
@@ -238,24 +263,6 @@ class VectorStoreMixin:
                     """,
                     [error, provider, purpose, self.owner, *chunk],
                 )
-
-    @locked
-    def vectors(self, provider: str) -> list[tuple[int, str, numpy.ndarray]]:
-        rows = self.connection.execute(
-            """
-            SELECT contents.id, contents.hash, embeddings.vector
-            FROM contents JOIN embeddings
-              ON embeddings.input_hash = contents.hash
-             AND embeddings.provider = ?
-             AND embeddings.purpose = 'document'
-            ORDER BY contents.id
-            """,
-            (provider,),
-        ).fetchall()
-        return [
-            (row["id"], row["hash"], _decode_vector(row["vector"]))
-            for row in rows
-        ]
 
     @locked
     def vector_count(self, provider: str) -> int:

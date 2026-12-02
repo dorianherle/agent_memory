@@ -167,23 +167,21 @@ class ExactNoteStorageTests(MemoryTestCase):
             self.memory.branch(first, 'retry', summary='try again')
         self.assertEqual(self.file.read_text(), 'uncommitted-wip')
 
-    def test_delete_and_close_questions_do_not_steal_uncommitted_files(self):
+    def test_delete_does_not_steal_uncommitted_files(self):
         noise = self.save('noise')
-        q_id = self.memory.open_question('Is cache warm?')
         self.file.write_text('important-code-change')
         self.memory.delete(noise)
-        self.memory.close_questions([q_id])
         checkpoint = self.memory.save('Real checkpoint for code change')
         self.assertIn('work.txt', self.memory._committed_files(checkpoint))
 
-    def test_ensure_goal_captures_polite_and_mid_sentence_steering(self):
-        self.memory.ensure_goal('Build the auth service')
-        self.assertIsNotNone(self.memory.ensure_goal('wait also clean the readme'))
-        self.assertIsNotNone(self.memory.ensure_goal('Please never touch the migration files'))
-        self.assertIsNotNone(self.memory.ensure_goal('Fix the login bug. Important: do not break v1 tokens'))
-        self.assertIsNone(self.memory.ensure_goal('What did we discuss earlier?'))
+    def test_capture_prompt_requires_explicit_prefix_or_slash_command(self):
+        self.assertIsNone(self.memory.capture_prompt('Build the auth service'))
+        self.assertIsNone(self.memory.capture_prompt('Please never touch the migration files'))
+        self.assertIsNotNone(self.memory.capture_prompt('/agent_memory_goal Build the auth service'))
+        self.assertIsNotNone(self.memory.capture_prompt('/agent_memory_guardrail Never touch migration files'))
+        self.assertIsNotNone(self.memory.capture_prompt('Constraint: do not break v1 tokens'))
 
-    def test_hook_respects_workspace_roots_and_survives_missing_mcp(self):
+    def test_hook_respects_workspace_roots(self):
         import os
         from unittest.mock import patch
         from agent_memory import Memory
@@ -191,17 +189,16 @@ class ExactNoteStorageTests(MemoryTestCase):
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop('AGENT_MEMORY_ROOT', None)
-            with patch('agent_memory.cursor.mcp._build_server', side_effect=SystemExit('no mcp')):
-                out = handle(
-                    'beforeSubmitPrompt',
-                    {'workspace_roots': [str(self.path)], 'prompt': 'Ship workspace_roots fix'},
-                )
+            out = handle(
+                'beforeSubmitPrompt',
+                {'workspace_roots': [str(self.path)], 'prompt': '/agent_memory_goal Ship workspace_roots fix'},
+            )
         self.assertTrue(out.get('continue'))
         with Memory(self.path) as mem:
             self.assertEqual([item.message for item in mem.state()], ['Ship workspace_roots fix'])
 
     def test_find_full_includes_matching_goal_note(self):
-        goal = self.memory.save_user('Migrate billing database to Postgres 16 with JWT leeway 30s\nDetails: strict schema')
+        goal = self.memory.set_goal('Migrate billing database to Postgres 16 with JWT leeway 30s\nDetails: strict schema')
         self.memory.save('Auth service uses JWT with 30s leeway')
         default_out = self.memory.call('memory', {'action': 'find', 'query': 'JWT leeway'})
         full_out = self.memory.call('memory', {'action': 'find', 'query': 'JWT leeway', 'full': True})
@@ -210,7 +207,7 @@ class ExactNoteStorageTests(MemoryTestCase):
         self.assertIn('Details: strict schema', full_out)
 
     def test_subagent_start_does_not_hijack_handoff_and_continue_keeps_related(self):
-        self.memory.ensure_goal('Optimize waveguide eigenmode solver')
+        self.memory.set_goal('Optimize waveguide eigenmode solver')
         prior = self.memory.save('Eigenmode SVD floor is 2.4e-4 on slab pool')
         real_handoff = self.memory.save('THINKER-4: test H5 factorised covering\nNext: run /tmp/t4_h5.py')
         spawn = self.memory.save(
@@ -221,6 +218,73 @@ class ExactNoteStorageTests(MemoryTestCase):
         self.assertIn(real_handoff[:8], pkt)
         self.assertNotIn(spawn[:8], pkt)
         self.assertIn(prior[:8], pkt)
+
+    def test_read_paths_minimize_git_subprocesses(self):
+        import subprocess
+        from unittest.mock import patch
+
+        self.file.write_text('v1\n')
+        self.memory.set_goal('Keep read paths lean')
+        self.memory.save('Verified work.txt baseline', {'files': ['work.txt'], 'handoff': True})
+        for i in range(15):
+            self.memory.save(f'Auto update work.txt {i}', {'auto': True}, _snapshot=False)
+        self.file.write_text('v2\n')
+
+        git_calls: list[str] = []
+        orig_run = subprocess.run
+
+        def traced_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd and cmd[0] == 'git':
+                git_calls.append(cmd[3] if len(cmd) > 3 else cmd[0])
+            return orig_run(cmd, *args, **kwargs)
+
+        with patch('agent_memory.core.subprocess.run', side_effect=traced_run):
+            pkt = self.memory.render_packet('work.txt')
+            self.assertIn('[stale]', pkt)
+            self.assertIn('Uncheckpointed edits: work.txt', pkt)
+            self.assertEqual(git_calls, ['status'])
+
+            git_calls.clear()
+            state_items = self.memory.state()
+            branches = self.memory.branches()
+            self.assertGreaterEqual(len(state_items), 2)
+            self.assertEqual(len(branches), 1)
+            self.assertEqual(git_calls, [])
+
+    def test_subagent_hooks_do_not_snapshot_untracked_files_and_ordinary_hooks_stay_quiet(self):
+        import os
+        import subprocess
+        from unittest.mock import patch
+        from agent_memory.cursor.hook import handle
+
+        scratch = self.path / 'scratch_artifact.bin'
+        scratch.write_text('temporary-scratch-data')
+
+        with patch.dict(os.environ, {'AGENT_MEMORY_ROOT': str(self.path)}):
+            handle(
+                'subagentStart',
+                {'subagent_id': 's123456', 'subagent_type': 'explore', 'task': 'Read code'},
+            )
+            spawn_id = self.memory.state()[-1].id
+            self.assertNotIn('scratch_artifact.bin', self.memory._committed_files(spawn_id))
+
+            git_calls: list[str] = []
+            orig_run = subprocess.run
+
+            def traced_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == 'git':
+                    git_calls.append(cmd[3] if len(cmd) > 3 else cmd[0])
+                return orig_run(cmd, *args, **kwargs)
+
+            with patch('agent_memory.core.subprocess.run', side_effect=traced_run):
+                handle('beforeSubmitPrompt', {'prompt': 'Just a regular coding question'})
+                handle('afterAgentResponse', {'text': 'Here is the answer'})
+            self.assertEqual(git_calls, [])
+            self.assertEqual(
+                (self.memory._git_dir / 'LAST_QUERY').read_text(encoding='utf-8'),
+                'Just a regular coding question',
+            )
+
 
 
 

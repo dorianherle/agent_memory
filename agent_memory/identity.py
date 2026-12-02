@@ -1,11 +1,8 @@
-"""Agent identity on memory entries (who said what).
-
-Every saved item gets ``payload["agent"]`` so shared memory across the
-parent agent and subagents can be colored and filtered in the dashboard.
-"""
+"""Agent identity on memory entries (who said what)."""
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -13,33 +10,10 @@ from pathlib import Path
 
 ENV_AGENT = "AGENT_MEMORY_AGENT"
 SESSIONS_FILE = "agent_sessions.json"
+SESSIONS_CAP = 200
 
 DEFAULT_AGENT = "agent"
 USER_AGENT = "user"
-
-# Stable category keys for HTML graph rendering.
-AGENT_COLORS = (
-    "blue",
-    "green",
-    "orange",
-    "purple",
-    "cyan",
-    "pink",
-    "yellow",
-    "gray",
-)
-
-# Hex used by the standalone HTML graph.
-AGENT_COLOR_HEX = {
-    "blue": "#7BAFE9",
-    "green": "#3FA266",
-    "orange": "#D08770",
-    "purple": "#9386F2",
-    "cyan": "#81A1C1",
-    "pink": "#B48EAD",
-    "yellow": "#F1B467",
-    "gray": "#A0A0A0",
-}
 
 
 def normalize_agent(name: str | None) -> str:
@@ -71,38 +45,27 @@ def resolve_agent(
     return normalize_agent(default)
 
 
-def agent_color_key(name: str) -> str:
-    """Map an agent name to a stable category color key."""
-    normalized = normalize_agent(name)
-    if normalized == USER_AGENT:
-        return "blue"
-    if normalized == DEFAULT_AGENT:
-        return "green"
-    digest = sum(ord(ch) for ch in normalized)
-    # Skip reserved blue/green so other agents don't collide with user/agent.
-    pool = AGENT_COLORS[2:]
-    return pool[digest % len(pool)]
-
-
-def agent_color_hex(name: str) -> str:
-    return AGENT_COLOR_HEX[agent_color_key(name)]
-
-
 def load_sessions(git_dir: Path) -> dict:
     path = Path(git_dir) / SESSIONS_FILE
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
 def save_sessions(git_dir: Path, data: dict) -> None:
-    path = Path(git_dir) / SESSIONS_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    git_dir = Path(git_dir)
+    git_dir.mkdir(parents=True, exist_ok=True)
+    if len(data) > SESSIONS_CAP:
+        keys = list(data.keys())[-SESSIONS_CAP:]
+        data = {k: data[k] for k in keys}
+    path = git_dir / SESSIONS_FILE
+    staged = path.with_suffix(".json.tmp")
+    staged.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    staged.replace(path)
 
 
 def register_session(
@@ -115,15 +78,19 @@ def register_session(
     parent_id: str | None = None,
 ) -> str:
     """Remember which agent owns a conversation/subagent session."""
+    git_dir = Path(git_dir)
+    git_dir.mkdir(parents=True, exist_ok=True)
     name = normalize_agent(agent)
-    sessions = load_sessions(git_dir)
-    sessions[session_id] = {
-        "agent": name,
-        "type": agent_type or name,
-        "task": (task or "")[:200],
-        "parent_id": parent_id,
-    }
-    save_sessions(git_dir, sessions)
+    with (git_dir / "sessions.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sessions = load_sessions(git_dir)
+        sessions[session_id] = {
+            "agent": name,
+            "type": agent_type or name,
+            "task": (task or "")[:200],
+            "parent_id": parent_id,
+        }
+        save_sessions(git_dir, sessions)
     return name
 
 

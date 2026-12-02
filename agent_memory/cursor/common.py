@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
-from agent_memory.core import Memory
+from agent_memory.core import HIDDEN_DIR, MARKER, Memory
 
 ENV_ROOT = "AGENT_MEMORY_ROOT"
+_CACHE_CAP = 4
 
 _resolved_root: Path | None = None
+_cred_mtimes: dict[Path, tuple[int, int]] = {}
+_shared_lock = threading.RLock()
+_shared_memories: OrderedDict[Path, tuple[int, Memory]] = OrderedDict()
 
 
 def _usable_root(raw: str | None) -> Path | None:
-    """Return a resolved root, or None if missing / unexpanded / useless."""
     if not raw:
         return None
     text = raw.strip()
-    # Cursor sometimes leaves placeholders literal in MCP env.
     if "${" in text or text.startswith("$"):
         return None
     path = Path(text).expanduser()
@@ -31,7 +35,6 @@ def resolve_root(
     *,
     fallback_root: str | Path | None = None,
 ) -> Path:
-    """Resolve the project root without touching the process-wide cache."""
     args = list(sys.argv[1:] if argv is None else argv)
     if "--root" in args:
         index = args.index("--root")
@@ -54,15 +57,13 @@ def resolve_root(
     return Path.cwd().resolve()
 
 
-def remember_root(argv: list[str] | None = None) -> Path:
-    """Resolve and pin the root for this process (call before stripping argv)."""
+def remember_root(argv: list[str] | None = None, *, fallback_root: str | None = None) -> Path:
     global _resolved_root
-    _resolved_root = resolve_root(argv)
+    _resolved_root = resolve_root(argv, fallback_root=fallback_root)
     return _resolved_root
 
 
 def _strip_root_argv() -> None:
-    """Remove our ``--root`` flag so CLI/MCP entrypoints do not see unknown args."""
     args = sys.argv[1:]
     cleaned = []
     skip = False
@@ -84,31 +85,66 @@ def memory_root(
     *,
     fallback_root: str | Path | None = None,
 ) -> Path:
-    """Project root that owns `.agent_memory/`.
-
-    Uses the pinned root when ``remember_root()`` was called (MCP server),
-    otherwise resolves from ``--root`` / env / cwd each time.
-    """
     if argv is None and _resolved_root is not None:
         return _resolved_root
     return resolve_root(argv, fallback_root=fallback_root)
 
 
-def get_memory(
-    goal: str | None = None,
-    *,
-    fallback_root: str | Path | None = None,
-) -> Memory:
-    root = memory_root(fallback_root=fallback_root)
-    # Gemini key + AGENT_MEMORY_PROVIDER from cursor install.
+def _stat_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def ensure_credentials_loaded(root: Path) -> None:
+    cred = root / HIDDEN_DIR / "credentials.env"
+    dotenv = root / ".env"
+    stamp = (_stat_mtime_ns(cred), _stat_mtime_ns(dotenv))
+    if _cred_mtimes.get(root) == stamp and (
+        os.environ.get("GEMINI_API_KEY") or stamp == (-1, -1)
+    ):
+        return
     from agent_memory.cursor.install import apply_credentials_env
 
     apply_credentials_env(root)
-    if not goal:
-        return Memory(root)
-    from agent_memory.goals import host_project, resolve_goal
+    _cred_mtimes[root] = stamp
 
-    record = resolve_goal(host_project(root), goal)
-    workspace = Path(record["workspace"])
-    apply_credentials_env(workspace)
-    return Memory(workspace)
+
+def get_memory(*, fallback_root: str | Path | None = None) -> Memory:
+    root = memory_root(fallback_root=fallback_root)
+    ensure_credentials_loaded(root)
+    return Memory(root)
+
+
+def get_shared_memory(*, fallback_root: str | Path | None = None) -> Memory:
+    """Return a warm process-cached `Memory` instance for long-lived servers."""
+    root = memory_root(fallback_root=fallback_root)
+    ensure_credentials_loaded(root)
+    marker = root / HIDDEN_DIR / MARKER
+    with _shared_lock:
+        cached = _shared_memories.get(root)
+        if cached is not None:
+            cached_ino, mem = cached
+            try:
+                cur_ino = marker.stat().st_ino
+                db_ok = mem._catalog is not None and mem._catalog.path.is_file()
+            except OSError:
+                cur_ino = -1
+                db_ok = False
+            if cur_ino == cached_ino and db_ok:
+                _shared_memories.move_to_end(root)
+                return mem
+            _shared_memories.pop(root, None)
+            mem.close()
+
+        mem = Memory(root)
+        try:
+            ino = marker.stat().st_ino
+        except OSError:
+            ino = 0
+        _shared_memories[root] = (ino, mem)
+        while len(_shared_memories) > _CACHE_CAP:
+            _, (_, evicted) = _shared_memories.popitem(last=False)
+            evicted.close()
+        return mem
