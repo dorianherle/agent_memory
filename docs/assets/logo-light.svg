@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none" role="img" aria-label="agent-memory logo (light mode)">
+  <!-- Swiss International Style: Transparent-background Brain + Git (for light surfaces) -->
+  <defs>
+    <mask id="am-cutout-light">
+      <rect width="256" height="256" fill="#FFFFFF"/>
+      <circle cx="86" cy="108" r="14" fill="#000000"/>
+      <circle cx="154" cy="96" r="14" fill="#000000"/>
+      <circle cx="114" cy="196" r="14" fill="#000000"/>
+      <circle cx="164" cy="126" r="17.5" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <g mask="url(#am-cutout-light)">
+    <!-- Outer cortical rail -->
+    <path d="M114 196
+             C114 176, 98 172, 78 168
+             C54 162, 46 138, 54 114
+             C58 84, 84 62, 122 60
+             C164 58, 198 80, 204 114
+             C210 144, 192 172, 160 176
+             C144 178, 138 186, 138 196"
+          stroke="#111318" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Central Git trunk -->
+    <path d="M114 196 V136 C114 112, 128 96, 154 96"
+          stroke="#111318" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Frontal branch -->
+    <path d="M114 136 C100 136, 90 124, 86 108"
+          stroke="#111318" stroke-width="13" stroke-linecap="round"/>
+    <!-- Temporal branch -->
+    <path d="M114 150 C134 150, 150 140, 164 126"
+          stroke="#111318" stroke-width="13" stroke-linecap="round"/>
+  </g>
+
+  <!-- Commit Nodes -->
+  <circle cx="86" cy="108" r="9" fill="#111318"/>
+  <circle cx="154" cy="96" r="9" fill="#111318"/>
+  <circle cx="114" cy="196" r="8.5" fill="#111318"/>
+  <!-- Active HEAD / State Packet Node (Swiss Vermilion) -->
+  <circle cx="164" cy="126" r="12.5" fill="#E12D39"/>
+</svg>

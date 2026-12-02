@@ -1,0 +1,1570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agent-memory</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect width='64' height='64' rx='10' fill='%23111318'/%3E%3Cg transform='scale(0.25)'%3E%3Cpath d='M114 196 C114 176, 98 172, 78 168 C54 162, 46 138, 54 114 C58 84, 84 62, 122 60 C164 58, 198 80, 204 114 C210 144, 192 172, 160 176 C144 178, 138 186, 138 196' stroke='%23F7F6F2' stroke-width='15' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M114 196 V136 C114 112, 128 96, 154 96' stroke='%23F7F6F2' stroke-width='13' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M114 136 C100 136, 90 124, 86 108' stroke='%23F7F6F2' stroke-width='13' stroke-linecap='round'/%3E%3Cpath d='M114 150 C134 150, 150 140, 164 126' stroke='%23F7F6F2' stroke-width='13' stroke-linecap='round'/%3E%3Ccircle cx='86' cy='108' r='13.5' fill='%23111318'/%3E%3Ccircle cx='86' cy='108' r='9.5' fill='%23F7F6F2'/%3E%3Ccircle cx='154' cy='96' r='13.5' fill='%23111318'/%3E%3Ccircle cx='154' cy='96' r='9.5' fill='%23F7F6F2'/%3E%3Ccircle cx='114' cy='196' r='13.5' fill='%23111318'/%3E%3Ccircle cx='114' cy='196' r='9' fill='%23F7F6F2'/%3E%3Ccircle cx='164' cy='126' r='18' fill='%23111318'/%3E%3Ccircle cx='164' cy='126' r='13' fill='%23E12D39'/%3E%3C/g%3E%3C/svg%3E" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { margin: 0; padding: 0; }
+    button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+
+    #app-root[data-theme="light"] {
+      --bg: #f5f5f7;
+      --card: #ffffff;
+      --sidebar: #f5f5f7;
+      --secondary: #e8e8ed;
+      --fg: #1d1d1f;
+      --muted: #6e6e73;
+      --border: #d2d2d7;
+      --card-border: #e5e5ea;
+      --primary: #0071e3;
+      --primary-fg: #ffffff;
+      --success: #34c759;
+      --warning: #ff9f0a;
+      --error: #ff3b30;
+    }
+    #app-root[data-theme="dark"] {
+      --bg: #000000;
+      --card: #141416;
+      --sidebar: #1c1c1e;
+      --secondary: #2c2c2e;
+      --fg: #f5f5f7;
+      --muted: #8e8e93;
+      --border: #2c2c2e;
+      --card-border: #242426;
+      --primary: #0a84ff;
+      --primary-fg: #ffffff;
+      --success: #30d158;
+      --warning: #ff9f0a;
+      --error: #ff453a;
+    }
+
+    #app-root {
+      --right-w: 420px;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--fg);
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding: 28px 20px;
+      transition: background-color 320ms cubic-bezier(0.32, 0.72, 0, 1), color 320ms cubic-bezier(0.32, 0.72, 0, 1);
+    }
+
+    .shell {
+      max-width: 1024px;
+      margin: 0 auto;
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06), 0 18px 40px rgba(0, 0, 0, 0.08);
+      overflow: hidden;
+    }
+
+    header.topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 15px 24px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand-logo-stroke { stroke: #F7F6F2; }
+    .brand-logo-node { fill: #F7F6F2; }
+    #app-root[data-theme="light"] .brand-logo-stroke { stroke: #111318; }
+    #app-root[data-theme="light"] .brand-logo-node { fill: #111318; }
+    .brand-name { font-weight: 600; font-size: 14px; letter-spacing: -0.2px; }
+    .sep { color: var(--border); }
+    .meta-summary { font-size: 12px; color: var(--muted); }
+    .header-right { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+
+    @keyframes breathe {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.88); }
+    }
+    .dot-breathe {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: inline-block;
+      animation: breathe 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    .live-pill { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+    .live-pill strong { font-weight: 500; color: var(--fg); }
+
+    .exit-inspect-top {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--warning);
+      color: var(--warning);
+      font-size: 12px;
+      font-weight: 500;
+      transition: background 180ms ease;
+    }
+    .exit-inspect-top:hover { background: var(--sidebar); }
+
+    .theme-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+      color: var(--fg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 180ms ease;
+    }
+    .theme-btn:hover { background: var(--secondary); }
+
+    .toast-bar {
+      padding: 8px 24px;
+      font-size: 12px;
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in srgb, var(--warning) 14%, var(--card));
+      color: var(--warning);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    /* Fixed-height split layout with rigid, zero-reflow right sheet */
+    .split {
+      display: flex;
+      height: 600px;
+      overflow: hidden;
+      position: relative;
+    }
+    #left-pane {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+    }
+    #right-pane {
+      width: 0;
+      height: 100%;
+      overflow: hidden;
+      flex-shrink: 0;
+      border-left: 0 solid var(--border);
+      background: var(--card);
+      transition:
+        width 420ms cubic-bezier(0.32, 0.72, 0, 1),
+        border-left-width 0ms linear 420ms;
+      will-change: width;
+    }
+    #right-pane.is-open {
+      width: var(--right-w);
+      border-left-width: 1px;
+      transition:
+        width 420ms cubic-bezier(0.32, 0.72, 0, 1),
+        border-left-width 0ms linear 0ms;
+    }
+    /* Pre-sized rigid inner sheet: text layout never reflows during slide! */
+    #right-sheet {
+      width: var(--right-w);
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      opacity: 0;
+      transform: translateX(28px);
+      transition:
+        transform 420ms cubic-bezier(0.32, 0.72, 0, 1),
+        opacity 280ms cubic-bezier(0.32, 0.72, 0, 1);
+      will-change: transform, opacity;
+    }
+    #right-pane.is-open #right-sheet {
+      opacity: 1;
+      transform: translateX(0);
+    }
+    #right-detail {
+      padding: 24px 26px;
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    #right-footer {
+      padding: 14px 26px;
+      border-top: 1px solid var(--card-border);
+      background: var(--card);
+      flex-shrink: 0;
+    }
+
+    #goals-list {
+      padding: 22px 24px;
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      gap: 12px;
+    }
+
+    .goal-card {
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      overflow: hidden;
+    }
+    .goal-head {
+      width: 100%;
+      text-align: left;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      transition: background 180ms ease;
+    }
+    .goal-head:hover { background: var(--sidebar); }
+    .goal-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .goal-title {
+      font-size: 14px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .goal-status-lbl { font-size: 12px; color: var(--muted); flex-shrink: 0; }
+    .goal-head-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .status-badge {
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    /* Physical upward card expansion: exact measured pixel height, zero opacity fade! */
+    .goal-collapse {
+      height: 0;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      transition: height 380ms cubic-bezier(0.32, 0.72, 0, 1);
+      will-change: height;
+    }
+    .goal-body-sheet {
+      width: 100%;
+      flex-shrink: 0;
+      border-bottom: 1px solid var(--card-border);
+    }
+
+    .graph-scroll {
+      padding: 12px 16px;
+      overflow-y: auto;
+      max-height: 365px;
+    }
+    .graph-wrap { position: relative; display: flex; align-items: flex-start; }
+    .rows-col { flex: 1; min-width: 0; }
+    .commit-row {
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-radius: 8px;
+      padding: 0 10px;
+      transition: background 150ms ease;
+    }
+    .commit-row:hover { background: var(--sidebar); }
+    .commit-row.is-selected { background: var(--secondary); }
+    .commit-row-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .commit-title {
+      font-size: 13.5px;
+      flex: 1 1 auto;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .commit-title.summary { font-weight: 500; }
+    .commit-title.deadend { font-weight: 500; color: var(--error); }
+    .commit-title.dead-child { color: var(--error); opacity: 0.82; }
+    .commit-time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+    .fold-lbl { font-size: 12px; color: var(--muted); flex-shrink: 0; white-space: nowrap; }
+    .chip {
+      padding: 2px 6px;
+      border-radius: 4px;
+      font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+      flex-shrink: 0;
+      max-width: 140px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .chip-warn {
+      color: var(--warning);
+      background: color-mix(in srgb, var(--warning) 16%, transparent);
+    }
+
+    .gap-btn {
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 20;
+      opacity: 0;
+      transition: opacity 160ms ease, background 160ms ease;
+    }
+    .gap-btn:hover, .gap-btn:focus { opacity: 1; }
+    .gap-btn.is-open {
+      opacity: 1;
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-fg);
+    }
+
+    .pin-box {
+      padding: 10px 16px;
+      border-top: 1px solid var(--card-border);
+      background: var(--sidebar);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .pin-row {
+      width: 100%;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .pin-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .pin-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--fg); }
+    .pin-sub {
+      margin-left: 20px;
+      padding-left: 10px;
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pin-sub p { margin: 0; }
+
+    .done-toggle {
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+      transition: background 160ms ease, color 160ms ease;
+    }
+    .done-toggle:hover { background: var(--sidebar); color: var(--fg); }
+    .done-inner { padding-bottom: 8px; display: flex; flex-direction: column; gap: 10px; }
+
+    .rp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .rp-head h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.2px; }
+    .close-btn { font-size: 13px; color: var(--muted); padding: 2px 6px; border-radius: 4px; }
+    .close-btn:hover { color: var(--fg); background: var(--sidebar); }
+    .rp-title { font-size: 14px; font-weight: 500; line-height: 1.4; }
+    .rp-mono { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+    .rp-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); margin-bottom: 4px; }
+    .rp-note { margin: 0; font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .rp-pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+      font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: pre-wrap;
+      overflow-x: auto;
+      color: var(--fg);
+    }
+    .inspect-btn {
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--sidebar);
+      font-size: 12px;
+      font-weight: 500;
+      text-align: center;
+      transition: background 160ms ease;
+    }
+    .inspect-btn:hover { background: var(--secondary); }
+
+    .empty-state { margin: auto; text-align: center; color: var(--muted); font-size: 13px; padding: 40px 20px; }
+
+    @media (max-width: 767px) {
+      .split { flex-direction: column; height: auto; min-height: 560px; }
+      #right-pane.is-open { width: 100%; border-left-width: 0; border-top: 1px solid var(--border); }
+      #right-sheet { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div id="app-root" data-theme="dark">
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <svg width="24" height="24" viewBox="0 0 64 64" fill="none" style="flex-shrink:0" role="img" aria-label="agent-memory logo">
+            <defs>
+              <mask id="brand-cutout">
+                <rect width="64" height="64" fill="#FFFFFF"/>
+                <circle cx="21.5" cy="27" r="3.8" fill="#000000"/>
+                <circle cx="38.5" cy="24" r="3.8" fill="#000000"/>
+                <circle cx="28.5" cy="49" r="3.8" fill="#000000"/>
+                <circle cx="41" cy="31.5" r="4.6" fill="#000000"/>
+              </mask>
+            </defs>
+            <g transform="scale(0.25)" mask="url(#brand-cutout)">
+              <path class="brand-logo-stroke" d="M114 196 C114 176, 98 172, 78 168 C54 162, 46 138, 54 114 C58 84, 84 62, 122 60 C164 58, 198 80, 204 114 C210 144, 192 172, 160 176 C144 178, 138 186, 138 196"
+                    stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+              <path class="brand-logo-stroke" d="M114 196 V136 C114 112, 128 96, 154 96"
+                    stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+              <path class="brand-logo-stroke" d="M114 136 C100 136, 90 124, 86 108"
+                    stroke-width="15" stroke-linecap="round"/>
+              <path class="brand-logo-stroke" d="M114 150 C134 150, 150 140, 164 126"
+                    stroke-width="15" stroke-linecap="round"/>
+            </g>
+            <g transform="scale(0.25)">
+              <circle class="brand-logo-node" cx="86" cy="108" r="10"/>
+              <circle class="brand-logo-node" cx="154" cy="96" r="10"/>
+              <circle class="brand-logo-node" cx="114" cy="196" r="9.5"/>
+              <circle cx="164" cy="126" r="13.5" fill="#E12D39"/>
+            </g>
+          </svg>
+          <span class="brand-name">agent-memory</span>
+          <span class="sep">|</span>
+          <span id="meta-summary" class="meta-summary">connecting…</span>
+        </div>
+
+        <div class="header-right">
+          <button id="exit-inspect-btn" type="button" class="exit-inspect-top" hidden>Exit inspect</button>
+          <div class="live-pill">
+            <span id="live-dot" class="dot-breathe" style="background: var(--success);"></span>
+            <span id="live-status"><strong>Connecting</strong></span>
+          </div>
+          <button id="theme-toggle" type="button" class="theme-btn" title="Toggle light / dark mode">
+            <svg id="theme-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"></svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast-bar" hidden>
+        <span id="toast-msg"></span>
+        <button id="toast-close" type="button">✕</button>
+      </div>
+
+      <div class="split" id="split-box">
+        <section id="left-pane">
+          <div id="goals-list"></div>
+        </section>
+
+        <section id="right-pane">
+          <div id="right-sheet">
+            <div id="right-detail"></div>
+            <div id="right-footer" hidden></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const DEMO_FALLBACK = {
+        project: "checkout-service",
+        branch: "main",
+        totalCommits: 24,
+        totalGoals: 3,
+        inspecting: null,
+        goals: [
+          {
+            id: "goal-1",
+            title: "Fix duplicate checkout writes",
+            goalLines: [
+              "Fix duplicate checkout writes when Stripe webhooks or clients retry.",
+              "Ensure concurrent POST /checkout requests with the same key resolve to one intent.",
+              "Verify 502/timeout recovery without double-charging."
+            ],
+            status: "working",
+            time: "Dec 2 · 10:12",
+            guardrails: [
+              "Keep public API unchanged (request/response schemas and status codes).",
+              "Never drop existing idempotency keys during database migration."
+            ],
+            commits: [
+              { id: "a0010aa", type: "commit", title: "Initial commit: checkout & webhook baseline", agent: "user", time: "Dec 2 · 10:12", files: "14 files baseline", body: "Baseline project snapshot before investigating duplicate writes.", prompt: "# MEMORY STATE\n## Goal\n[goal-1] Fix duplicate checkout writes\n\n## Handoff\n[a0010aa] Initial commit: checkout & webhook baseline" },
+              { id: "c4019ef", type: "summary", title: "Summary: Traced duplicate charge to retry middleware", agent: "planner", time: "Dec 2 · 10:18", files: "checkout.py, webhook.py", body: "Root cause isolated to retry middleware missing idempotency key propagation.", prompt: "# MEMORY STATE\n## Goal\n[goal-1] Fix duplicate checkout writes\n\n## Steering and guardrails\n- Keep public API unchanged\n\n## Handoff\n[c4019ef] Summary: Traced duplicate charge to retry middleware", children: [
+                { id: "b1102aa", title: "Reproduced double POST in test_checkout.py", time: "10:14", fullTime: "Dec 2 · 10:14", agent: "explorer", files: "test_checkout.py", body: "Reproduced double POST in test_checkout.py", prompt: "# MEMORY STATE\n## Handoff\n[b1102aa] Reproduced double POST in test_checkout.py" },
+                { id: "b9921cc", title: "Confirmed webhook lacks idempotency_key", time: "10:15", fullTime: "Dec 2 · 10:15", agent: "explorer", files: "webhook.py", body: "Confirmed webhook lacks idempotency_key", prompt: "# MEMORY STATE\n## Handoff\n[b9921cc] Confirmed webhook lacks idempotency_key" },
+                { id: "c0112ab", title: "Mapped retry backoff schedule", time: "10:17", fullTime: "Dec 2 · 10:17", agent: "explorer", files: "webhook.py", body: "Mapped retry backoff schedule", prompt: "# MEMORY STATE\n## Handoff\n[c0112ab] Mapped retry backoff schedule" }
+              ]},
+              { id: "f49a120", type: "commit", title: "Added request_id column to payment_intents", agent: "coder", time: "Dec 2 · 10:21", files: "migrations/0042.sql, models.py", body: "Branch point: schema column added cleanly; agent later reset back to this commit after the row-lock dead end.", prompt: "# MEMORY STATE\n## Goal\n[goal-1] Fix duplicate checkout writes\n\n## Handoff\n[f49a120] Added request_id column to payment_intents" },
+              { id: "88d102b", type: "deadend", branchFrom: "f49a120", title: "Dead end: DB row lock deadlocks async workers", agent: "coder", time: "Dec 2 · 10:28", files: "checkout.py (reset to f49a120)", body: "Realized SELECT FOR UPDATE deadlocks pool at 8 workers. Summarized dead end and reset code back to [f49a120].", prompt: "# MEMORY STATE\n## Handoff\n[88d102b] Dead end: DB row lock deadlocks async workers", children: [
+                { id: "81a001c", title: "Added SELECT FOR UPDATE in checkout.py", time: "10:23", fullTime: "Dec 2 · 10:23", agent: "coder", files: "checkout.py", body: "Added SELECT FOR UPDATE in checkout.py", prompt: "# MEMORY STATE\n## Handoff\n[81a001c] Added SELECT FOR UPDATE in checkout.py" },
+                { id: "84b119d", title: "Tuned SQLAlchemy pool_timeout", time: "10:25", fullTime: "Dec 2 · 10:25", agent: "coder", files: "db.py", body: "Tuned SQLAlchemy pool_timeout", prompt: "# MEMORY STATE\n## Handoff\n[84b119d] Tuned SQLAlchemy pool_timeout" },
+                { id: "87c204e", title: "Pool deadlocked under 8x async test", time: "10:27", fullTime: "Dec 2 · 10:27", agent: "tester", files: "test_checkout.py", body: "Pool deadlocked under 8x async test", prompt: "# MEMORY STATE\n## Handoff\n[87c204e] Pool deadlocked under 8x async test" }
+              ]},
+              { id: "44f812a", type: "summary", title: "Summary: Migrated payment_intents with idempotency_key", agent: "coder", time: "Dec 2 · 10:38", files: "migrations/0042.sql, models.py", body: "Continued from [f49a120] using conflict-free upsert instead of row locks.", prompt: "# MEMORY STATE\n## Handoff\n[44f812a] Summary: Migrated payment_intents with idempotency_key", children: [
+                { id: "11c9e04", title: "Implemented ON CONFLICT DO NOTHING upsert", time: "10:31", fullTime: "Dec 2 · 10:31", agent: "coder", files: "checkout.py", body: "Implemented ON CONFLICT DO NOTHING upsert", prompt: "# MEMORY STATE\n## Handoff\n[11c9e04] Implemented ON CONFLICT DO NOTHING upsert" },
+                { id: "21d440a", title: "Added unique partial index", time: "10:34", fullTime: "Dec 2 · 10:34", agent: "coder", files: "migrations/0042.sql", body: "Added unique partial index", prompt: "# MEMORY STATE\n## Handoff\n[21d440a] Added unique partial index" },
+                { id: "33a901c", title: "Handled NULL legacy rows", time: "10:36", fullTime: "Dec 2 · 10:36", agent: "coder", files: "models.py", body: "Handled NULL legacy rows", prompt: "# MEMORY STATE\n## Handoff\n[33a901c] Handled NULL legacy rows" }
+              ]},
+              { id: "58d910e", type: "commit", title: "Injected SQL", agent: "coder", time: "Dec 2 · 10:45", files: "checkout.py", body: "Wired parameterized upsert query into checkout handler.", prompt: "# MEMORY STATE\n## Handoff\n[58d910e] Injected SQL" },
+              { id: "71c330f", type: "deadend", branchFrom: "58d910e", title: "Dead end: Redis Lua lock drops TTL on failover", agent: "coder", time: "Dec 2 · 10:51", files: "lock.py (reset to 58d910e)", body: "Realized Redis failover drops ephemeral TTL key before DB commit. Reset back to [58d910e].", prompt: "# MEMORY STATE\n## Handoff\n[71c330f] Dead end: Redis Lua lock drops TTL on failover", children: [
+                { id: "70a112b", title: "Tried Redis Lua pre-lock wrapper", time: "10:48", fullTime: "Dec 2 · 10:48", agent: "coder", files: "lock.py", body: "Tried Redis Lua pre-lock wrapper", prompt: "# MEMORY STATE\n## Handoff\n[70a112b] Tried Redis Lua pre-lock wrapper" },
+                { id: "70f991c", title: "Simulated Redis primary failover — lost TTL", time: "10:50", fullTime: "Dec 2 · 10:50", agent: "tester", files: "test_lock.py", body: "Simulated Redis primary failover — lost TTL", prompt: "# MEMORY STATE\n## Handoff\n[70f991c] Simulated Redis primary failover — lost TTL" }
+              ]},
+              { id: "60f112a", type: "commit", title: "Fixed SQL string", drift: "checkout.py", agent: "coder", time: "Dec 2 · 10:55", files: "checkout.py", body: "Continued from [58d910e]: fixed escaping on RETURNING intent_id.", prompt: "# MEMORY STATE\n## Handoff\n[60f112a] Fixed SQL string" },
+              { id: "62a119e", type: "commit", title: "Added 32x concurrency race test", agent: "tester", time: "Dec 2 · 10:59", files: "test_checkout.py", body: "32 concurrent tasks hit POST /checkout with identical keys; 1 row written.", prompt: "# MEMORY STATE\n## Handoff\n[62a119e] Added 32x concurrency race test" },
+              { id: "91d440f", type: "commit", title: "Verified 502 retry preserves intent", agent: "tester", time: "Dec 2 · 11:02", files: "test_checkout.py", body: "502 retry replays original intent without double-charging.", prompt: "# MEMORY STATE\n## Goal\n[goal-1] Fix duplicate checkout writes\n\n## Steering and guardrails\n- Keep public API unchanged\n\n## Handoff\n[91d440f] Verified 502 retry preserves intent" }
+            ]
+          },
+          {
+            id: "goal-2",
+            title: "Normalize Stripe webhook signature headers",
+            goalLines: ["Normalize Stripe-Signature header casing across proxy hops.", "Preserve raw request body bytes before JSON middleware."],
+            status: "done",
+            time: "Dec 1 · 16:40",
+            guardrails: ["Reject unsigned payloads in production mode."],
+            commits: [
+              { id: "d9012aa", type: "summary", title: "Preserved raw request bytes for HMAC check", agent: "coder", time: "Dec 1 · 17:05", files: "webhook.py, test_webhook.py", body: "Middleware caches raw bytes before FastAPI JSON parsing.", prompt: "# MEMORY STATE\n## Handoff\n[d9012aa] Preserved raw request bytes for HMAC check", children: [
+                { id: "d1001ab", title: "Reproduced signature mismatch behind nginx", time: "16:48", fullTime: "Dec 1 · 16:48", agent: "coder", files: "webhook.py", body: "Reproduced signature mismatch behind nginx", prompt: "# MEMORY STATE\n## Handoff\n[d1001ab] Reproduced signature mismatch behind nginx" },
+                { id: "d4421bc", title: "Added RawBodyMiddleware", time: "16:56", fullTime: "Dec 1 · 16:56", agent: "coder", files: "webhook.py", body: "Added RawBodyMiddleware", prompt: "# MEMORY STATE\n## Handoff\n[d4421bc] Added RawBodyMiddleware" }
+              ]}
+            ]
+          },
+          {
+            id: "goal-3",
+            title: "Add structured audit log for refunds",
+            goalLines: ["Emit immutable audit events for full and partial refunds."],
+            status: "done",
+            time: "Nov 29 · 11:15",
+            guardrails: ["Never log raw cardholder PII."],
+            commits: [
+              { id: "a7712ee", type: "commit", title: "Added refund_audit table & PII redaction", agent: "coder", time: "Nov 29 · 11:42", files: "audit.py, migrations/0040.sql", body: "All refund paths emit redacted actor, reason, and intent_id.", prompt: "# MEMORY STATE\n## Handoff\n[a7712ee] Added refund_audit table & PII redaction" }
+            ]
+          }
+        ]
+      };
+
+      const isStandaloneDemo = location.protocol === "file:";
+      let state = { project: "", branch: "main", totalCommits: 0, totalGoals: 0, inspecting: null, goals: [] };
+      const expandedGoals = new Set();
+      const expandedGoalDetails = new Set();
+      const expandedSummaries = new Set();
+      const foldProgress = {}; // id -> 0..1 for smooth 60fps upward SVG + row glide
+      let foldAnimFrame = null;
+      const expandedGuardrails = new Set();
+      let initializedExpansion = false;
+      let doneSectionOpen = false;
+      let selectedCommitId = null;
+      let selectedPromptId = null;
+      let lastStructureKey = "";
+
+      const appRoot = document.getElementById("app-root");
+      const splitBox = document.getElementById("split-box");
+
+      // Precompute exact pixel width of right sheet so text NEVER reflows while sliding!
+      function syncRightWidth() {
+        const w = splitBox.clientWidth || 980;
+        appRoot.style.setProperty("--right-w", Math.round(w * 0.42) + "px");
+      }
+      window.addEventListener("resize", syncRightWidth);
+      syncRightWidth();
+
+      // Theme toggle
+      const themeBtn = document.getElementById("theme-toggle");
+      const themeIcon = document.getElementById("theme-icon");
+      const SUN_SVG = '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>';
+      const MOON_SVG = '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+      let currentTheme = "dark";
+      try {
+        currentTheme = localStorage.getItem("agent-memory-theme") || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+      } catch (_) {}
+
+      function applyTheme(t) {
+        currentTheme = t;
+        try { localStorage.setItem("agent-memory-theme", t); } catch (_) {}
+        appRoot.setAttribute("data-theme", t);
+        themeIcon.innerHTML = t === "dark" ? SUN_SVG : MOON_SVG;
+      }
+      themeBtn.onclick = (e) => {
+        e.stopPropagation();
+        applyTheme(currentTheme === "dark" ? "light" : "dark");
+      };
+      applyTheme(currentTheme);
+
+      // Click anywhere outside a commit row / prompt button / right panel -> slide right panel closed!
+      document.addEventListener("click", (e) => {
+        if (!selectedCommitId && !selectedPromptId) return;
+        if (e.target.closest(".commit-row, .gap-btn, #right-pane, #exit-inspect-btn, #toast")) return;
+        selectedCommitId = null;
+        selectedPromptId = null;
+        syncSelectionClasses();
+        renderRightPanel();
+      });
+
+      function showToast(msg) {
+        const el = document.getElementById("toast");
+        document.getElementById("toast-msg").textContent = msg;
+        el.hidden = false;
+      }
+      document.getElementById("toast-close").onclick = () => {
+        document.getElementById("toast").hidden = true;
+      };
+
+      function findCommit(id) {
+        for (const g of state.goals || []) {
+          for (const c of g.commits || []) {
+            if (c.id === id) return { goal: g, commit: c };
+            for (const ch of c.children || []) {
+              if (ch.id === id) {
+                return {
+                  goal: g,
+                  commit: {
+                    id: ch.id,
+                    title: ch.title,
+                    body: ch.body || ch.title,
+                    agent: ch.agent || c.agent,
+                    time: ch.fullTime || ch.time,
+                    files: ch.files || c.files,
+                    prompt: ch.prompt || c.prompt
+                  }
+                };
+              }
+            }
+          }
+        }
+        return null;
+      }
+
+      function syncSelectionClasses() {
+        document.querySelectorAll(".commit-row[data-commit-id]").forEach((el) => {
+          el.classList.toggle("is-selected", el.dataset.commitId === selectedCommitId);
+        });
+        document.querySelectorAll(".gap-btn[data-prompt-id]").forEach((el) => {
+          el.classList.toggle("is-open", el.dataset.promptId === selectedPromptId);
+        });
+      }
+
+      async function runInspect(commitId) {
+        if (isStandaloneDemo) {
+          state.inspecting = { id: commitId, branch: state.branch || "main" };
+          lastStructureKey = "";
+          renderAll();
+          return;
+        }
+        try {
+          const resp = await fetch("/api/inspect", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: commitId })
+          });
+          const data = await resp.json();
+          if (!data.ok) {
+            showToast(data.error || "Could not inspect snapshot");
+            return;
+          }
+          document.getElementById("toast").hidden = true;
+          if (data.state) applyServerState(data.state);
+        } catch (err) {
+          showToast(String(err));
+        }
+      }
+
+      async function runInspectDone() {
+        if (isStandaloneDemo) {
+          state.inspecting = null;
+          lastStructureKey = "";
+          renderAll();
+          return;
+        }
+        try {
+          const resp = await fetch("/api/inspect_done", { method: "POST" });
+          const data = await resp.json();
+          if (!data.ok) {
+            showToast(data.error || "Could not exit inspect mode");
+            return;
+          }
+          document.getElementById("toast").hidden = true;
+          if (data.state) applyServerState(data.state);
+        } catch (err) {
+          showToast(String(err));
+        }
+      }
+
+      document.getElementById("exit-inspect-btn").onclick = runInspectDone;
+
+      function animateSummaryToggle(summaryId, anchorCommitId) {
+        const opening = !expandedSummaries.has(summaryId);
+        if (opening) expandedSummaries.add(summaryId);
+        else expandedSummaries.delete(summaryId);
+
+        const startVal = foldProgress[summaryId] !== undefined ? foldProgress[summaryId] : (opening ? 0 : 1);
+        const endVal = opening ? 1 : 0;
+        const duration = 360;
+        const t0 = performance.now();
+
+        // Apple cubic-bezier(0.32, 0.72, 0, 1) approximation
+        const easeOutApple = (t) => 1 - Math.pow(1 - t, 3.4);
+
+        if (foldAnimFrame) cancelAnimationFrame(foldAnimFrame);
+
+        const step = (now) => {
+          const raw = Math.min(1, (now - t0) / duration);
+          const eased = easeOutApple(raw);
+          foldProgress[summaryId] = startVal + (endVal - startVal) * eased;
+
+          // Keep clicked summary row stationary under cursor while commits glide upward above it!
+          const prevBtn = document.querySelector(`.commit-row[data-commit-id="${anchorCommitId}"]`);
+          const prevScrollEl = prevBtn ? prevBtn.closest(".graph-scroll") : null;
+          const prevTop = prevBtn ? prevBtn.getBoundingClientRect().top : null;
+          const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+
+          renderGoals(prevScrollTop);
+
+          const nextBtn = document.querySelector(`.commit-row[data-commit-id="${anchorCommitId}"]`);
+          const nextScrollEl = nextBtn ? nextBtn.closest(".graph-scroll") : null;
+          if (prevTop !== null && nextBtn && nextScrollEl) {
+            const delta = nextBtn.getBoundingClientRect().top - prevTop;
+            if (Math.abs(delta) > 0.5) {
+              nextScrollEl.scrollTop += delta;
+            }
+          }
+
+          if (raw < 1) {
+            foldAnimFrame = requestAnimationFrame(step);
+          } else {
+            if (!opening) delete foldProgress[summaryId];
+            else foldProgress[summaryId] = 1;
+            foldAnimFrame = null;
+          }
+        };
+
+        foldAnimFrame = requestAnimationFrame(step);
+      }
+      function selectPrompt(commitId) {
+        selectedCommitId = null;
+        selectedPromptId = selectedPromptId === commitId ? null : commitId;
+        syncSelectionClasses();
+        renderRightPanel();
+      }
+
+      function setCollapseOpen(el, open, immediate) {
+        if (!el) return;
+        const sheet = el.firstElementChild;
+        if (!sheet) return;
+        if (immediate) {
+          const prev = el.style.transition;
+          el.style.transition = "none";
+          el.classList.toggle("is-open", open);
+          el.style.height = open ? "auto" : "0px";
+          el.offsetHeight;
+          el.style.transition = prev;
+          return;
+        }
+        if (open) {
+          el.classList.add("is-open");
+          el.style.height = "0px";
+          el.offsetHeight;
+          el.style.height = sheet.offsetHeight + "px";
+          const onEnd = (ev) => {
+            if (ev.target !== el) return;
+            el.removeEventListener("transitionend", onEnd);
+            if (el.classList.contains("is-open")) el.style.height = "auto";
+          };
+          el.addEventListener("transitionend", onEnd);
+        } else {
+          el.style.height = sheet.offsetHeight + "px";
+          el.offsetHeight;
+          el.classList.remove("is-open");
+          el.style.height = "0px";
+        }
+      }
+
+      function syncAllCollapseHeights(immediate) {
+        document.querySelectorAll("[data-goal-collapse]").forEach((el) => {
+          setCollapseOpen(el, expandedGoals.has(el.dataset.goalCollapse), immediate);
+        });
+        const dc = document.querySelector("[data-done-collapse]");
+        if (dc) setCollapseOpen(dc, doneSectionOpen, immediate);
+      }
+
+      function toggleGoal(gId) {
+        const opening = !expandedGoals.has(gId);
+        expandedGoals.clear();
+        selectedCommitId = null;
+        selectedPromptId = null;
+        if (opening) expandedGoals.add(gId);
+
+        const targetGoal = (state.goals || []).find((x) => x.id === gId);
+        if (opening && targetGoal && targetGoal.status === "working" && doneSectionOpen) {
+          doneSectionOpen = false;
+          const dc = document.querySelector("[data-done-collapse]");
+          const da = document.querySelector("[data-done-arrow]");
+          if (dc) setCollapseOpen(dc, false, false);
+          if (da) da.textContent = "▸";
+        }
+
+        document.querySelectorAll("[data-goal-collapse]").forEach((el) => {
+          setCollapseOpen(el, el.dataset.goalCollapse === gId && opening, false);
+        });
+        document.querySelectorAll("[data-goal-arrow]").forEach((el) => {
+          el.textContent = (el.dataset.goalArrow === gId && opening) ? "▾" : "▸";
+        });
+        syncSelectionClasses();
+        renderRightPanel();
+      }
+
+      function renderHeader() {
+        const gCount = state.totalGoals || 0;
+        const cCount = state.totalCommits || 0;
+        const proj = state.project ? `${state.project} · ` : "";
+        document.getElementById("meta-summary").textContent =
+          `${proj}${gCount} ${gCount === 1 ? "goal" : "goals"} · ${cCount} ${cCount === 1 ? "commit" : "commits"}`;
+
+        const dot = document.getElementById("live-dot");
+        const st = document.getElementById("live-status");
+        const exitBtn = document.getElementById("exit-inspect-btn");
+
+        if (state.inspecting && state.inspecting.id) {
+          dot.style.background = "var(--warning)";
+          st.innerHTML = `<strong style="color: var(--warning);">Inspecting [${state.inspecting.id.slice(0, 7)}]</strong> · saves paused`;
+          exitBtn.hidden = false;
+        } else {
+          dot.style.background = "var(--success)";
+          st.innerHTML = `<strong>Live</strong> · ${state.branch || "main"}`;
+          exitBtn.hidden = true;
+        }
+      }
+
+      function buildGoalCard(g) {
+        const isOpen = expandedGoals.has(g.id);
+        const card = document.createElement("div");
+        card.className = "goal-card";
+
+        const head = document.createElement("button");
+        head.type = "button";
+        head.className = "goal-head";
+
+        const statusBadge = g.status === "working"
+          ? `<span class="status-badge" style="background: color-mix(in srgb, var(--primary) 16%, transparent);">
+               <span class="dot-breathe" style="width:7px;height:7px;background:var(--primary);"></span>
+             </span>`
+          : `<span class="status-badge" style="background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success);">
+               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+             </span>`;
+
+        head.innerHTML = `
+          <div class="goal-head-left">
+            ${statusBadge}
+            <span class="goal-title">${escapeHtml(g.title)}</span>
+            <span class="goal-status-lbl">${g.status === "working" ? "Working" : "Done"}</span>
+          </div>
+          <div class="goal-head-right">
+            <span>${escapeHtml(g.time || "")}</span>
+            <span data-goal-arrow="${g.id}">${isOpen ? "▾" : "▸"}</span>
+          </div>
+        `;
+        head.onclick = () => toggleGoal(g.id);
+
+        const collapse = document.createElement("div");
+        collapse.className = `goal-collapse ${isOpen ? "is-open" : ""}`;
+        collapse.dataset.goalCollapse = g.id;
+
+        const sheet = document.createElement("div");
+        sheet.className = "goal-body-sheet";
+
+        const scrollArea = document.createElement("div");
+        scrollArea.className = "graph-scroll";
+
+        const ROW_H = 36;
+        const LANE_X = [16, 36, 56];
+
+        const rows = [];
+        const orderedCommits = (g.commits || []).slice().reverse();
+        orderedCommits.forEach((n) => {
+          const count = (n.children || []).length;
+          const isDead = n.type === "deadend";
+          const prog = foldProgress[n.id] !== undefined
+            ? foldProgress[n.id]
+            : (expandedSummaries.has(n.id) ? 1 : 0);
+          const isExp = expandedSummaries.has(n.id);
+          const showKids = count > 0 && prog > 0.001;
+
+          rows.push({
+            id: n.id,
+            type: n.type,
+            lane: isDead ? 1 : 0,
+            branchFrom: n.branchFrom || null,
+            title: n.title,
+            time: n.time,
+            drift: n.drift,
+            count,
+            isExp,
+            prog,
+            h: ROW_H
+          });
+
+          // Both main-branch summaries and dead-end summaries sit at the end (top) of their steps,
+          // so unfolding expands their older steps smoothly DOWNWARD beneath the summary!
+          if (showKids) {
+            n.children.slice().reverse().forEach((c) => {
+              rows.push({
+                id: c.id,
+                type: isDead ? "dead-child" : "child",
+                lane: 1,
+                parentSummaryId: n.id,
+                title: c.title,
+                time: c.fullTime || c.time,
+                h: ROW_H * prog,
+                prog
+              });
+            });
+          }
+        });
+
+        if (!rows.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.style.padding = "18px 8px";
+          empty.textContent = "No notes saved under this goal yet.";
+          scrollArea.appendChild(empty);
+        } else {
+          // Precompute cumulative y offsets and centers for smooth fractional row heights
+          const rowTop = [];
+          let accY = 0;
+          rows.forEach((r) => {
+            rowTop.push(accY);
+            accY += r.h;
+          });
+          const totalH = Math.max(ROW_H, accY);
+          const rowY = (idx) => rowTop[idx] + rows[idx].h / 2;
+
+          const mainChildRows = new Set(
+            rows.map((r, i) => (r.type === "child" ? i : -1)).filter((i) => i >= 0)
+          );
+          rows.forEach((r, i) => {
+            if (r.type === "deadend") {
+              const branchIdx = rows.findIndex((p) => p.id === r.branchFrom);
+              const endIdx = branchIdx >= 0 ? branchIdx : i + 1;
+              let collides = false;
+              for (let k = i; k <= endIdx; k++) {
+                if (mainChildRows.has(k)) { collides = true; break; }
+              }
+              if (collides) {
+                r.lane = 2;
+                rows.forEach((ch) => { if (ch.parentSummaryId === r.id) ch.lane = 2; });
+              }
+            }
+          });
+
+          const maxLane = rows.reduce((m, r) => Math.max(m, r.lane), 0);
+          const svgW = LANE_X[maxLane] + 18;
+
+          const graphWrap = document.createElement("div");
+          graphWrap.className = "graph-wrap";
+
+          const svgNS = "http://www.w3.org/2000/svg";
+          const svg = document.createElementNS(svgNS, "svg");
+          svg.setAttribute("width", String(svgW));
+          svg.setAttribute("height", String(totalH));
+          svg.setAttribute("viewBox", `0 0 ${svgW} ${totalH}`);
+          svg.style.flexShrink = "0";
+
+          const addEl = (tag, attrs) => {
+            const el = document.createElementNS(svgNS, tag);
+            Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+            svg.appendChild(el);
+            return el;
+          };
+
+          const lane0Idxs = rows.map((r, i) => (r.lane === 0 ? i : -1)).filter((i) => i >= 0);
+          if (lane0Idxs.length > 1) {
+            addEl("line", {
+              x1: LANE_X[0],
+              y1: rowY(lane0Idxs[0]),
+              x2: LANE_X[0],
+              y2: rowY(lane0Idxs[lane0Idxs.length - 1]),
+              stroke: "var(--primary)",
+              "stroke-width": 2,
+              "stroke-opacity": 0.45,
+              "stroke-linecap": "round"
+            });
+          }
+
+          rows.forEach((r, i) => {
+            if (r.type === "deadend") {
+              const parentIdx = rows.findIndex((p) => p.id === r.branchFrom);
+              const fromIdx = parentIdx >= 0 ? parentIdx : rows.findIndex((p, j) => j > i && p.lane === 0);
+              if (fromIdx < 0) return;
+
+              const x0 = LANE_X[0], y0 = rowY(fromIdx);
+              const xB = LANE_X[r.lane], yTip = rowY(i);
+              const childIdxs = rows.map((c, j) => (c.parentSummaryId === r.id ? j : -1)).filter((j) => j >= 0);
+              const firstBranchRow = childIdxs.length ? childIdxs[childIdxs.length - 1] : i;
+              const yForkEnd = rowY(firstBranchRow);
+              const midFork = (y0 + yForkEnd) / 2;
+
+              addEl("path", {
+                d: `M ${x0} ${y0} C ${x0} ${midFork}, ${xB} ${midFork}, ${xB} ${yForkEnd}`,
+                fill: "none",
+                stroke: "var(--error)",
+                "stroke-width": 2,
+                "stroke-opacity": 0.8,
+                "stroke-linecap": "round"
+              });
+
+              if (yForkEnd > yTip) {
+                addEl("line", {
+                  x1: xB,
+                  y1: yForkEnd,
+                  x2: xB,
+                  y2: yTip,
+                  stroke: "var(--error)",
+                  "stroke-width": 2,
+                  "stroke-opacity": 0.8,
+                  "stroke-linecap": "round"
+                });
+              }
+            }
+          });
+
+          // Unfolded summary loops (children sit BELOW summary node `i`, merging UP into `i`!)
+          const rootSummaryChildIdxs = new Set();
+          rows.forEach((r, i) => {
+            if (r.type === "summary" && r.prog > 0.001) {
+              const childIdxs = rows.map((c, j) => (c.parentSummaryId === r.id ? j : -1)).filter((j) => j >= 0);
+              if (!childIdxs.length) return;
+              const newestChild = childIdxs[0];
+              const oldestChild = childIdxs[childIdxs.length - 1];
+              const x0 = LANE_X[0];
+              const x1 = LANE_X[0] + (LANE_X[1] - LANE_X[0]) * r.prog;
+              const op = 0.55 * r.prog;
+              const belowIdx = lane0Idxs.find((idx0) => idx0 > oldestChild);
+
+              if (belowIdx !== undefined) {
+                if (childIdxs.length > 1) {
+                  addEl("line", {
+                    x1: x1,
+                    y1: rowY(newestChild),
+                    x2: x1,
+                    y2: rowY(oldestChild),
+                    stroke: "var(--primary)",
+                    "stroke-width": 2,
+                    "stroke-opacity": op
+                  });
+                }
+
+                // Top merge curve: newest child merges UP into Summary node `i` on Lane 0
+                const yNew = rowY(newestChild), ySum = rowY(i), midTop = (yNew + ySum) / 2;
+                addEl("path", {
+                  d: `M ${x1} ${yNew} C ${x1} ${midTop}, ${x0} ${midTop}, ${x0} ${ySum}`,
+                  fill: "none",
+                  stroke: "var(--primary)",
+                  "stroke-width": 2,
+                  "stroke-opacity": op
+                });
+
+                // Bottom fork curve: older parent commit below on Lane 0 forks UP into oldest child on Lane 1
+                const yBelow = rowY(belowIdx), yOld = rowY(oldestChild), midBot = (yBelow + yOld) / 2;
+                addEl("path", {
+                  d: `M ${x0} ${yBelow} C ${x0} ${midBot}, ${x1} ${midBot}, ${x1} ${yOld}`,
+                  fill: "none",
+                  stroke: "var(--primary)",
+                  "stroke-width": 2,
+                  "stroke-opacity": op
+                });
+              } else {
+                // No older commit below this summary: anchor the oldest folded commit on Lane 0
+                // so the timeline starts directly on the main line thread.
+                rootSummaryChildIdxs.add(oldestChild);
+                rows[oldestChild].lane = 0;
+
+                if (childIdxs.length === 1) {
+                  addEl("line", {
+                    x1: x0,
+                    y1: rowY(oldestChild),
+                    x2: x0,
+                    y2: rowY(i),
+                    stroke: "var(--primary)",
+                    "stroke-width": 2,
+                    "stroke-opacity": op
+                  });
+                } else {
+                  const secondOldest = childIdxs[childIdxs.length - 2];
+                  const yOld = rowY(oldestChild), ySecond = rowY(secondOldest), midBot = (yOld + ySecond) / 2;
+                  addEl("path", {
+                    d: `M ${x0} ${yOld} C ${x0} ${midBot}, ${x1} ${midBot}, ${x1} ${ySecond}`,
+                    fill: "none",
+                    stroke: "var(--primary)",
+                    "stroke-width": 2,
+                    "stroke-opacity": op
+                  });
+
+                  if (childIdxs.length > 2) {
+                    addEl("line", {
+                      x1: x1,
+                      y1: rowY(newestChild),
+                      x2: x1,
+                      y2: ySecond,
+                      stroke: "var(--primary)",
+                      "stroke-width": 2,
+                      "stroke-opacity": op
+                    });
+                  }
+
+                  const yNew = rowY(newestChild), ySum = rowY(i), midTop = (yNew + ySum) / 2;
+                  addEl("path", {
+                    d: `M ${x1} ${yNew} C ${x1} ${midTop}, ${x0} ${midTop}, ${x0} ${ySum}`,
+                    fill: "none",
+                    stroke: "var(--primary)",
+                    "stroke-width": 2,
+                    "stroke-opacity": op
+                  });
+                }
+              }
+            }
+          });
+
+          rows.forEach((r, i) => {
+            const isAnimChild = r.type === "child" || r.type === "dead-child";
+            const prog = isAnimChild ? r.prog : 1;
+            const cx = r.type === "child" && !rootSummaryChildIdxs.has(i)
+              ? LANE_X[0] + (LANE_X[1] - LANE_X[0]) * prog
+              : LANE_X[r.lane];
+            const cy = rowY(i);
+            if (r.type === "deadend") {
+              addEl("circle", { cx, cy, r: 6.5, fill: "var(--card)", stroke: "var(--error)", "stroke-width": 2 });
+              addEl("path", {
+                d: `M ${cx - 2.4} ${cy - 2.4} L ${cx + 2.4} ${cy + 2.4} M ${cx + 2.4} ${cy - 2.4} L ${cx - 2.4} ${cy + 2.4}`,
+                stroke: "var(--error)",
+                "stroke-width": 1.8,
+                "stroke-linecap": "round"
+              });
+            } else if (r.type === "dead-child") {
+              addEl("circle", { cx, cy, r: 4.5 * prog, fill: "var(--card)", stroke: "var(--error)", "stroke-width": 2, opacity: prog });
+            } else if (r.type === "summary") {
+              addEl("rect", {
+                x: cx - 8.5,
+                y: cy - 8.5,
+                width: 17,
+                height: 17,
+                rx: 4,
+                fill: "var(--card)"
+              });
+              addEl("path", {
+                d: `M ${cx} ${cy - 6.2} L ${cx + 6.4} ${cy - 2.8} L ${cx} ${cy + 0.6} L ${cx - 6.4} ${cy - 2.8} Z`,
+                fill: "var(--card)",
+                stroke: "var(--primary)",
+                "stroke-width": 1.7,
+                "stroke-linejoin": "round"
+              });
+              addEl("path", {
+                d: `M ${cx - 6.4} ${cy + 0.5} L ${cx} ${cy + 3.9} L ${cx + 6.4} ${cy + 0.5}`,
+                fill: "none",
+                stroke: "var(--primary)",
+                "stroke-width": 1.7,
+                "stroke-linecap": "round",
+                "stroke-linejoin": "round"
+              });
+              addEl("path", {
+                d: `M ${cx - 6.4} ${cy + 3.6} L ${cx} ${cy + 7.0} L ${cx + 6.4} ${cy + 3.6}`,
+                fill: "none",
+                stroke: "var(--primary)",
+                "stroke-width": 1.7,
+                "stroke-linecap": "round",
+                "stroke-linejoin": "round"
+              });
+            } else if (r.type === "child") {
+              addEl("circle", { cx, cy, r: 4.5 * prog, fill: "var(--card)", stroke: "var(--primary)", "stroke-width": 2, opacity: prog });
+            } else {
+              addEl("circle", { cx, cy, r: 5, fill: "var(--card)", stroke: "var(--primary)", "stroke-width": 2.2 });
+            }
+          });
+
+          graphWrap.appendChild(svg);
+
+          rows.forEach((r, i) => {
+            if (i < rows.length - 1 && r.type !== "deadend" && (r.prog === undefined || r.prog >= 0.99)) {
+              const nextCommit = rows[i + 1];
+              const targetId = nextCommit ? nextCommit.id : r.id;
+              const isPromptOpen = selectedPromptId === targetId;
+              const gapBtn = document.createElement("button");
+              gapBtn.type = "button";
+              gapBtn.title = "View injected # MEMORY STATE prompt";
+              gapBtn.dataset.promptId = targetId;
+              gapBtn.className = `gap-btn ${isPromptOpen ? "is-open" : ""}`;
+              gapBtn.style.left = `${LANE_X[r.lane] - 9}px`;
+              gapBtn.style.top = `${rowTop[i + 1] - 9}px`;
+              gapBtn.innerHTML = `<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
+              gapBtn.onclick = (e) => {
+                e.stopPropagation();
+                selectPrompt(targetId);
+              };
+              graphWrap.appendChild(gapBtn);
+            }
+          });
+
+          const rowsCol = document.createElement("div");
+          rowsCol.className = "rows-col";
+
+          rows.forEach((r) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.dataset.commitId = r.id;
+            btn.style.height = `${r.h}px`;
+            if (r.type === "child" || r.type === "dead-child") {
+              btn.style.overflow = "hidden";
+              btn.style.opacity = String(r.prog);
+            }
+            btn.className = `commit-row ${selectedCommitId === r.id ? "is-selected" : ""}`;
+
+            let meta = "";
+            if (r.count) {
+              meta += `<span class="fold-lbl">${r.count} folded ${r.isExp ? "▾" : "▸"}</span>`;
+            }
+            if (r.drift) {
+              meta += `<span class="chip chip-warn">drift: ${escapeHtml(r.drift)}</span>`;
+            }
+            if (state.inspecting && state.inspecting.id === r.id) {
+              meta += `<span class="chip chip-warn">inspecting</span>`;
+            }
+
+            btn.innerHTML = `
+              <div class="commit-row-left">
+                <span class="commit-title ${r.type}">${escapeHtml(r.title)}</span>
+                ${meta}
+              </div>
+              <span class="commit-time">${escapeHtml(r.time || "")}</span>
+            `;
+
+            btn.onclick = (e) => {
+              e.stopPropagation();
+              selectedPromptId = null;
+              selectedCommitId = selectedCommitId === r.id ? null : r.id;
+
+              if (r.count) {
+                animateSummaryToggle(r.id, r.id);
+              } else {
+                syncSelectionClasses();
+              }
+              renderRightPanel();
+            };
+            rowsCol.appendChild(btn);
+          });
+
+          graphWrap.appendChild(rowsCol);
+          scrollArea.appendChild(graphWrap);
+        }
+
+        sheet.appendChild(scrollArea);
+
+        const pinBox = document.createElement("div");
+        pinBox.className = "pin-box";
+
+        const gLines = g.goalLines && g.goalLines.length ? g.goalLines : [g.title];
+        const gDetOpen = expandedGoalDetails.has(g.id);
+        const gDetBtn = document.createElement("button");
+        gDetBtn.type = "button";
+        gDetBtn.className = "pin-row";
+        gDetBtn.innerHTML = `
+          <div class="pin-row-left">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+            <span class="pin-text">${escapeHtml(gLines[0])}</span>
+          </div>
+          ${gLines.length > 1 ? `<span style="color:var(--muted);flex-shrink:0">${gDetOpen ? "▾" : "▸"}</span>` : ""}
+        `;
+        if (gLines.length > 1) {
+          gDetBtn.onclick = (e) => {
+            e.stopPropagation();
+            if (gDetOpen) expandedGoalDetails.delete(g.id);
+            else expandedGoalDetails.add(g.id);
+            renderGoals();
+          };
+        }
+        pinBox.appendChild(gDetBtn);
+
+        if (gDetOpen && gLines.length > 1) {
+          const gSub = document.createElement("div");
+          gSub.className = "pin-sub";
+          gLines.slice(1).forEach((ln) => {
+            const p = document.createElement("p");
+            p.textContent = ln;
+            gSub.appendChild(p);
+          });
+          pinBox.appendChild(gSub);
+        }
+
+        const rules = g.guardrails || [];
+        if (rules.length) {
+          const grOpen = expandedGuardrails.has(g.id);
+          const grBtn = document.createElement("button");
+          grBtn.type = "button";
+          grBtn.className = "pin-row";
+          grBtn.innerHTML = `
+            <div class="pin-row-left">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>
+              <span class="pin-text" style="font-weight:500">${escapeHtml(rules[0])}</span>
+            </div>
+            ${rules.length > 1 ? `<span style="color:var(--muted);flex-shrink:0">${grOpen ? "▾" : "▸"}</span>` : ""}
+          `;
+          if (rules.length > 1) {
+            grBtn.onclick = (e) => {
+              e.stopPropagation();
+              if (grOpen) expandedGuardrails.delete(g.id);
+              else expandedGuardrails.add(g.id);
+              renderGoals();
+            };
+          }
+          pinBox.appendChild(grBtn);
+
+          if (grOpen && rules.length > 1) {
+            const grSub = document.createElement("div");
+            grSub.className = "pin-sub";
+            rules.slice(1).forEach((rule) => {
+              const p = document.createElement("p");
+              p.textContent = rule;
+              grSub.appendChild(p);
+            });
+            pinBox.appendChild(grSub);
+          }
+        }
+
+        sheet.appendChild(pinBox);
+        collapse.appendChild(sheet);
+        card.appendChild(collapse);
+        card.appendChild(head);
+        return card;
+      }
+
+      function renderGoals(preserveScrollTop) {
+        const list = document.getElementById("goals-list");
+        list.innerHTML = "";
+        const goals = state.goals || [];
+        if (!goals.length) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "No commits in .agent_memory/ yet — use memory_save or Goal: in your agent session.";
+          list.appendChild(empty);
+          return;
+        }
+
+        const workingGoals = goals.filter((g) => g.status === "working");
+        const doneGoals = goals.filter((g) => g.status === "done");
+
+        workingGoals.forEach((g) => list.appendChild(buildGoalCard(g)));
+
+        if (doneGoals.length) {
+          const doneWrap = document.createElement("div");
+          const doneCollapse = document.createElement("div");
+          doneCollapse.className = `goal-collapse ${doneSectionOpen ? "is-open" : ""}`;
+          doneCollapse.dataset.doneCollapse = "1";
+
+          const doneSheet = document.createElement("div");
+          doneSheet.className = "goal-body-sheet done-inner";
+          doneSheet.style.borderBottom = "0";
+          doneGoals.forEach((g) => doneSheet.appendChild(buildGoalCard(g)));
+          doneCollapse.appendChild(doneSheet);
+          doneWrap.appendChild(doneCollapse);
+
+          const doneToggle = document.createElement("button");
+          doneToggle.type = "button";
+          doneToggle.className = "done-toggle";
+          doneToggle.innerHTML = `
+            <span style="display:flex;align-items:center;gap:8px;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--success)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              <span style="font-weight:500;">Done (${doneGoals.length})</span>
+            </span>
+            <span data-done-arrow="1">${doneSectionOpen ? "▾" : "▸"}</span>
+          `;
+          doneToggle.onclick = () => {
+            doneSectionOpen = !doneSectionOpen;
+            if (doneSectionOpen) {
+              expandedGoals.clear();
+              selectedCommitId = null;
+              selectedPromptId = null;
+              document.querySelectorAll("[data-goal-collapse]").forEach((el) => setCollapseOpen(el, false, false));
+              document.querySelectorAll("[data-goal-arrow]").forEach((el) => { el.textContent = "▸"; });
+              syncSelectionClasses();
+              renderRightPanel();
+            }
+            setCollapseOpen(doneCollapse, doneSectionOpen, false);
+            const arr = doneToggle.querySelector("[data-done-arrow]");
+            if (arr) arr.textContent = doneSectionOpen ? "▾" : "▸";
+          };
+          doneWrap.appendChild(doneToggle);
+          list.appendChild(doneWrap);
+        }
+
+        syncAllCollapseHeights(true);
+        if (preserveScrollTop !== undefined) {
+          const sc = list.querySelector(".goal-collapse.is-open .graph-scroll");
+          if (sc) sc.scrollTop = preserveScrollTop;
+        }
+      }
+
+      function renderRightPanel() {
+        syncRightWidth();
+        const rightPane = document.getElementById("right-pane");
+        const detailEl = document.getElementById("right-detail");
+        const footerEl = document.getElementById("right-footer");
+
+        if (selectedPromptId) {
+          const hit = findCommit(selectedPromptId);
+          if (hit) {
+            footerEl.hidden = true;
+            detailEl.innerHTML = `
+              <div class="rp-head">
+                <h2>Injected Prompt State</h2>
+                <button id="close-right-btn" type="button" class="close-btn">✕</button>
+              </div>
+              <div class="rp-mono">At [${escapeHtml(selectedPromptId.slice(0, 8))}] · ${escapeHtml(hit.commit.time || "")}</div>
+              <pre class="rp-pre"></pre>
+            `;
+            detailEl.querySelector("pre").textContent = hit.commit.prompt || "# MEMORY STATE\n(empty)";
+            document.getElementById("close-right-btn").onclick = () => {
+              selectedPromptId = null;
+              syncSelectionClasses();
+              renderRightPanel();
+            };
+            rightPane.classList.add("is-open");
+            return;
+          }
+        }
+
+        if (selectedCommitId) {
+          const hit = findCommit(selectedCommitId);
+          if (hit) {
+            const sel = hit.commit;
+            const isCurrentInspect = Boolean(state.inspecting && state.inspecting.id === sel.id);
+            detailEl.innerHTML = `
+              <div class="rp-head">
+                <h2>Commit Snapshot</h2>
+                <button id="close-right-btn" type="button" class="close-btn">✕</button>
+              </div>
+              <div>
+                <div class="rp-title">${escapeHtml(sel.title)}</div>
+                <div class="rp-mono" style="margin-top:4px;">[${escapeHtml(sel.id.slice(0, 8))}] · @${escapeHtml(sel.agent || "agent")} · ${escapeHtml(sel.time || "")}</div>
+              </div>
+              <div>
+                <div class="rp-label">Note</div>
+                <p class="rp-note">${escapeHtml(sel.body || sel.title)}</p>
+              </div>
+              <div>
+                <div class="rp-label">Files</div>
+                <div class="rp-mono">${escapeHtml(sel.files || "—")}</div>
+              </div>
+            `;
+            footerEl.hidden = false;
+            footerEl.innerHTML = `
+              <button id="inspect-code-btn" type="button" class="inspect-btn">
+                ${isCurrentInspect ? "Exit inspect" : "Inspect code"}
+              </button>
+            `;
+            document.getElementById("close-right-btn").onclick = () => {
+              selectedCommitId = null;
+              syncSelectionClasses();
+              renderRightPanel();
+            };
+            document.getElementById("inspect-code-btn").onclick = () => {
+              if (isCurrentInspect) runInspectDone();
+              else runInspect(sel.id);
+            };
+            rightPane.classList.add("is-open");
+            return;
+          }
+        }
+
+        // Note: keep existing detailEl DOM intact while sliding closed so it slides out as one solid block!
+        rightPane.classList.remove("is-open");
+      }
+
+      function escapeHtml(str) {
+        return String(str || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function applyServerState(next) {
+        if (!next || next.error) return;
+        const key = JSON.stringify([next.branch, next.totalCommits, next.inspecting, (next.goals || []).map((g) => [g.id, (g.commits || []).length])]);
+        state = next;
+        if (!initializedExpansion && (state.goals || []).length) {
+          initializedExpansion = true;
+          const working = state.goals.find((g) => g.status === "working") || state.goals[0];
+          if (working) expandedGoals.add(working.id);
+        }
+        renderHeader();
+        if (key !== lastStructureKey) {
+          lastStructureKey = key;
+          renderGoals();
+        }
+        renderRightPanel();
+      }
+
+      function renderAll() {
+        renderHeader();
+        renderGoals();
+        renderRightPanel();
+      }
+
+      if (isStandaloneDemo) {
+        applyServerState(DEMO_FALLBACK);
+      } else {
+        fetch("/api/state")
+          .then((r) => r.json())
+          .then(applyServerState)
+          .catch(() => applyServerState(DEMO_FALLBACK));
+
+        const es = new EventSource("/api/events");
+        es.onmessage = (ev) => {
+          try { applyServerState(JSON.parse(ev.data)); } catch (_) {}
+        };
+        es.onerror = () => {
+          document.getElementById("live-status").innerHTML = "<strong>Reconnecting…</strong>";
+        };
+      }
+    })();
+  </script>
+</body>
+</html>
