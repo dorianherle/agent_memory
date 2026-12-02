@@ -117,6 +117,13 @@ class TestWrapper(MemoryTestCase):
                 "inspect",
                 "inspect_done",
                 "graph",
+                "begin",
+                "accept",
+                "reject",
+                "suspend",
+                "resume",
+                "backtrack",
+                "check",
             ],
         )
 

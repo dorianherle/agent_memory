@@ -13,23 +13,28 @@ memory_save(text="Fix duplicate checkout writes under webhook retry", role="goal
 memory_save(text="Keep public CheckoutResponse schema and routes unchanged", role="guardrail")
 ```
 
-## 2. Risky refactor with a rollback checkpoint
+## 2. Structured experiment with automatic rollback (`begin` / `accept` / `reject`)
 
-Save **before** the edit so the snapshot captures the clean pre-refactor files:
-
-```python
-memory_save(text="Pre-refactor checkpoint: 42 call sites of get_cwd, 127 tests green\nNext: rename across src/", handoff=True)
-```
-
-If the refactor goes sideways and the user agrees to roll back:
+Establish the baseline once, checkpoint verified milestones with `evidence` and `alternatives`, and let `reject` recover automatically without commit hashes:
 
 ```python
-memory_branch(
-    id="<checkpoint_id>",
-    name="rename-v2",
-    label="Flat rename broke dynamic plugin lookup; keeping get_cwd alias next",
+memory_begin(intent="Refactor checkout retry handler")
+# after validating an intermediate milestone:
+memory_accept(
+    text="Extracted idempotent token validator",
+    evidence="pytest tests/test_tokens.py -> 14 passed",
+    alternatives=["Advisory lock", "UNIQUE constraint"],
+)
+# if an attempt fails:
+memory_reject(
+    reason="pg_advisory_lock dropped under PgBouncer transaction pooling",
+    evidence="pytest tests/test_checkout.py::test_pool_recycle -> FAILED",
+    tried="Advisory lock",
+    exhausted=True,
 )
 ```
+
+For manual historical branching to an arbitrary commit SHA, `memory_branch(id=..., name=..., label=...)` remains available.
 
 ## 3. Recording a dead end so future sessions don't repeat it
 

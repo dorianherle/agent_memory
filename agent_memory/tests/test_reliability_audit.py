@@ -159,13 +159,19 @@ class ExactNoteStorageTests(MemoryTestCase):
         self.memory.save('Removed obsolete episode suite')
         self.assertIn(note, self.memory._stale_ids([ self.memory.find(ids=note)[0] ]))
 
-    def test_branch_refuses_dirty_worktree_without_clobbering_edits(self):
+    def test_branch_auto_snapshots_dirty_worktree_onto_abandoned_branch(self):
         first = self.save('first')
         self.save('second')
         self.file.write_text('uncommitted-wip')
-        with self.assertRaisesRegex(RuntimeError, 'save current changes before branching'):
-            self.memory.branch(first, 'retry', summary='try again')
-        self.assertEqual(self.file.read_text(), 'uncommitted-wip')
+        self.memory.branch(first, 'retry', summary='Dead end: wip failed')
+        # Working file is cleanly restored to `first`
+        self.assertEqual(self.file.read_text(), 'first')
+        # And the uncommitted wip is safely preserved on the abandoned branch tip
+        abandoned = next(b for b in self.memory.branches() if not b['current'])
+        self.assertEqual(
+            self.memory._run('show', f"{abandoned['name']}:work.txt"),
+            'uncommitted-wip',
+        )
 
     def test_delete_does_not_steal_uncommitted_files(self):
         noise = self.save('noise')

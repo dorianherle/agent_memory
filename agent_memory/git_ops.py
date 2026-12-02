@@ -6,6 +6,9 @@ import json
 import os
 import posixpath
 import re
+import shutil
+import subprocess
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +18,7 @@ HIDDEN_DIR = ".agent_memory"
 ARCHIVE_PREFIX = ".agent_memory_archive_"
 PAYLOAD_PREFIX = "Agent-Memory-Payload: "
 OPERATION_KEY = "_agent_memory"
+RECOVERY_TX_FILE = "RECOVERY_TX"
 FIELD_SEPARATOR = "\x00"
 RECORD_SEPARATOR = "\x02"
 
@@ -240,8 +244,12 @@ def ensure_exclude(
     return nested
 
 
-def parse_record(raw: str) -> dict:
-    item_id, parents, timestamp, body = raw.split(FIELD_SEPARATOR, 3)
+def parse_record(raw: str, *, has_tree: bool = False) -> dict:
+    if has_tree:
+        item_id, tree_id, parents, timestamp, body = raw.split(FIELD_SEPARATOR, 4)
+    else:
+        item_id, parents, timestamp, body = raw.split(FIELD_SEPARATOR, 3)
+        tree_id = ""
     marker = f"\n\n{PAYLOAD_PREFIX}"
     if marker in body:
         message, payload_text = body.rsplit(marker, 1)
@@ -255,6 +263,7 @@ def parse_record(raw: str) -> dict:
         message = json.loads(message)
     return {
         "id": item_id.strip(),
+        "tree_id": tree_id.strip(),
         "parents": parents.split(),
         "datetime": datetime.fromisoformat(timestamp),
         "message": (
@@ -278,7 +287,7 @@ def read_records(
     arguments = [
         "log",
         "--reverse",
-        "--format=%H%x00%P%x00%cI%x00%B%x02",
+        "--format=%H%x00%T%x00%P%x00%cI%x00%B%x02",
         *new_tips,
     ]
     if old_tips:
@@ -286,7 +295,7 @@ def read_records(
     raw = run_git(*arguments)
     try:
         return [
-            parse_record(record)
+            parse_record(record, has_tree=True)
             for record in raw.split(RECORD_SEPARATOR)
             if record.strip()
         ]
@@ -299,12 +308,233 @@ def read_records(
                 run_git(
                     "show",
                     "--no-patch",
-                    "--format=%H%x00%P%x00%cI%x00%B",
+                    "--format=%H%x00%T%x00%P%x00%cI%x00%B",
                     item_id,
-                )
+                ),
+                has_tree=True,
             )
             for item_id in ids
         ]
+
+
+def head_tree(run_git: Callable[..., str], rev: str = "HEAD") -> str:
+    """Return the 40-hex Git tree SHA for ``rev`` (or ``''`` if unresolvable)."""
+    if not rev:
+        return ""
+    return run_git("rev-parse", "--verify", f"{rev}^{{tree}}", check=False)
+
+
+def _run_git_with_env(
+    git_dir: Path,
+    work_tree: Path,
+    *args: str,
+    env_extra: dict[str, str] | None = None,
+    input_data: bytes | None = None,
+    check: bool = True,
+) -> str:
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    command = [
+        "git",
+        f"--git-dir={git_dir}",
+        f"--work-tree={work_tree}",
+        *args,
+    ]
+    result = subprocess.run(
+        command,
+        cwd=work_tree,
+        capture_output=True,
+        input=input_data,
+        env=env,
+    )
+    stdout = result.stdout.decode("utf-8")
+    stderr = result.stderr.decode("utf-8")
+    if check and result.returncode:
+        detail = (stderr or stdout).strip()
+        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+    return stdout.strip()
+
+
+def compute_worktree_tree(
+    git_dir: Path,
+    work_tree: Path,
+    *,
+    scan_nested: bool = True,
+) -> tuple[str, Path]:
+    """Stage working files into an isolated temporary index and return ``(tree_sha, tx_index_path)``.
+
+    Never mutates ``.agent_memory/index``, ``HEAD``, ``refs/heads/*``, or any working-tree file.
+    """
+    ensure_exclude(git_dir / "info" / "exclude", work_tree, scan_nested=scan_nested)
+    tx_index = git_dir / f"TX_INDEX.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    base_index = git_dir / "index"
+    try:
+        if base_index.is_file():
+            shutil.copy2(base_index, tx_index)
+        env_extra = {"GIT_INDEX_FILE": str(tx_index)}
+        _run_git_with_env(git_dir, work_tree, "add", "-A", env_extra=env_extra)
+        tree_sha = _run_git_with_env(git_dir, work_tree, "write-tree", env_extra=env_extra)
+        return tree_sha, tx_index
+    except Exception:
+        tx_index.unlink(missing_ok=True)
+        raise
+
+
+def _write_recovery_tx(git_dir: Path, data: dict) -> Path:
+    tx_path = git_dir / RECOVERY_TX_FILE
+    tmp_path = git_dir / f"{RECOVERY_TX_FILE}.tmp.{os.getpid()}"
+    payload = json.dumps(data, sort_keys=True).encode("utf-8")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, tx_path)
+    return tx_path
+
+
+def atomic_archive_and_restore(
+    git_dir: Path,
+    work_tree: Path,
+    run_git: Callable[..., str],
+    *,
+    home_branch: str,
+    parent_commit: str,
+    base_id: str,
+    archive_ref_prefix: str,
+    commit_body: str,
+    tree_sha: str | None = None,
+    tx_index: Path | None = None,
+    restore_worktree: bool = True,
+    _fault_hook: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    """Durably archive the current workspace onto ``archive_ref`` before restoring ``base_id``.
+
+    Uses an isolated ``TX_INDEX``, ``git commit-tree``, atomic ``git update-ref``, and a
+    write-ahead ``RECOVERY_TX`` journal so ``home_branch`` never transiently points at
+    an unaccepted commit and excluded files are never touched.
+    """
+    owns_tx = tx_index is None or tree_sha is None
+    if owns_tx:
+        tree_sha, tx_index = compute_worktree_tree(git_dir, work_tree, scan_nested=True)
+    assert tx_index is not None and tree_sha is not None
+    tx_path: Path | None = None
+    try:
+        if _fault_hook:
+            _fault_hook("after_tx_stage")
+
+        ct_args = ["commit-tree", tree_sha]
+        if parent_commit:
+            ct_args.extend(["-p", parent_commit])
+        commit_id = _run_git_with_env(
+            git_dir,
+            work_tree,
+            *ct_args,
+            input_data=commit_body.encode("utf-8"),
+        )
+        archive_ref = f"{archive_ref_prefix}-{commit_id[:8]}"
+
+        if restore_worktree:
+            tx_path = _write_recovery_tx(
+                git_dir,
+                {
+                    "home_branch": home_branch,
+                    "base_id": base_id,
+                    "archive_ref": archive_ref,
+                    "archive_commit": commit_id,
+                    "tx_index": tx_index.name,
+                },
+            )
+
+        if _fault_hook:
+            _fault_hook("after_commit_tree")
+
+        run_git("update-ref", archive_ref, commit_id)
+        run_git("cat-file", "-e", f"{commit_id}^{{commit}}")
+
+        if not restore_worktree:
+            tx_index.unlink(missing_ok=True)
+            return commit_id, archive_ref
+
+        if _fault_hook:
+            _fault_hook("after_archive_ref")
+
+        os.replace(tx_index, git_dir / "index")
+
+        if _fault_hook:
+            _fault_hook("after_index_swap")
+
+        run_git("read-tree", "--reset", "-u", base_id)
+        run_git("checkout-index", "-f", "-a")
+        run_git("update-ref", f"refs/heads/{home_branch}", base_id)
+        run_git("symbolic-ref", "HEAD", f"refs/heads/{home_branch}")
+
+        if _fault_hook:
+            _fault_hook("after_read_tree")
+
+        if tx_path is not None:
+            tx_path.unlink(missing_ok=True)
+        return commit_id, archive_ref
+    except Exception:
+        if not restore_worktree and tx_index.exists():
+            tx_index.unlink(missing_ok=True)
+        elif tx_path is None and tx_index.exists():
+            tx_index.unlink(missing_ok=True)
+        raise
+
+
+def recover_pending_tx(
+    git_dir: Path,
+    run_git: Callable[..., str],
+) -> bool:
+    """Finish an interrupted ``atomic_archive_and_restore`` transaction if ``RECOVERY_TX`` is present."""
+    tx_path = git_dir / RECOVERY_TX_FILE
+    recovered = False
+    if tx_path.is_file():
+        data = json.loads(tx_path.read_text(encoding="utf-8"))
+        archive_commit = data["archive_commit"]
+        archive_ref = data["archive_ref"]
+        base_id = data["base_id"]
+        home_branch = data["home_branch"]
+        tx_index_name = data.get("tx_index")
+
+        run_git("cat-file", "-e", f"{archive_commit}^{{commit}}")
+        run_git("update-ref", archive_ref, archive_commit)
+
+        if tx_index_name:
+            tx_candidate = git_dir / tx_index_name
+            if tx_candidate.is_file():
+                os.replace(tx_candidate, git_dir / "index")
+            else:
+                run_git("read-tree", "--reset", archive_commit)
+        else:
+            run_git("read-tree", "--reset", archive_commit)
+
+        run_git("read-tree", "--reset", "-u", base_id)
+        run_git("checkout-index", "-f", "-a")
+        run_git("update-ref", f"refs/heads/{home_branch}", base_id)
+        run_git("symbolic-ref", "HEAD", f"refs/heads/{home_branch}")
+        tx_path.unlink(missing_ok=True)
+        recovered = True
+
+    for stale_idx in git_dir.glob("TX_INDEX.*"):
+        stale_idx.unlink(missing_ok=True)
+    for stale_tmp in git_dir.glob(f"{RECOVERY_TX_FILE}.tmp.*"):
+        stale_tmp.unlink(missing_ok=True)
+    return recovered
+
+
+def overlay_commit_onto_worktree(
+    run_git: Callable[..., str],
+    base_id: str,
+    overlay_commit_id: str,
+) -> None:
+    """Populate the working tree from ``overlay_commit_id`` while keeping index anchored at ``base_id``."""
+    run_git("read-tree", "--reset", "-u", overlay_commit_id)
+    run_git("checkout-index", "-f", "-a")
+    run_git("read-tree", "--reset", base_id)
 
 
 def read_commit_files(

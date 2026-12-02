@@ -36,7 +36,14 @@ Read the codebase directly (`rg`, file reads, tests) for current state. Query
 
 | Tool | Use |
 |---|---|
-| `memory_save(text, role="note", files=None, handoff=False, agent=None, payload=None)` | Save a dead end, decision, pre-edit checkpoint, handoff (`handoff=True`), or user-confirmed `role="goal"`/`"guardrail"`. |
+| `memory_begin(intent=None, trying=None, context=None, agent=None)` | Establish or confirm the baseline recovery checkpoint before starting an experiment. |
+| `memory_accept(text, evidence=None, alternatives=None, tried=None, exhaust=None, context=None, files=None, allow_empty=None, force=False, agent=None)` | Promote validated progress to the active checkpoint (pass tool/test output in `evidence` and observed options in `alternatives`). |
+| `memory_reject(reason, evidence=None, tried=None, exhausted=False, exhaust=None, alternatives=None, context=None, agent=None)` | Snapshot a failed experiment and automatically restore the active checkpoint (no commit ID needed; set `exhausted=True` only when the entire alternative is ruled out). |
+| `memory_suspend(text, trying=None, context=None, restore_checkpoint=False, agent=None)` | Preserve unfinished in-progress work without marking it failed. |
+| `memory_resume(id=None)` | Load a suspended workspace snapshot back into the working tree. |
+| `memory_backtrack(reason=None, exhausted=None, id=None, agent=None)` | Archive the current checkpoint and return to an earlier checkpoint when alternatives are exhausted. |
+| `memory_check(context=None)` | Check before execution whether `(checkpoint, workspace, context)` duplicates a prior failed attempt. |
+| `memory_save(text, role="note", files=None, handoff=False, agent=None, payload=None)` | Save a general note, decision, handoff (`handoff=True`), or user-confirmed `role="goal"`/`"guardrail"`. |
 | `memory_summarize(text, agent=None)` | Fold recent work notes behind one summary commit (`covers`) while keeping Goal & Guardrails pinned. |
 | `memory_find(query=None, text=None, ids=None, all_branches=False, full=False, limit=None)` | Search notes (SQLite FTS5 + optional HNSW embeddings). |
 | `memory_history(full=False)` | Chronological work-note headlines; `full=True` includes folded steps and bodies. |

@@ -34,6 +34,13 @@ class McpServerTests(MemoryTestCase):
                 "memory_inspect",
                 "memory_inspect_done",
                 "memory_branch",
+                "memory_begin",
+                "memory_accept",
+                "memory_reject",
+                "memory_suspend",
+                "memory_resume",
+                "memory_backtrack",
+                "memory_check",
             },
         )
 
@@ -447,6 +454,13 @@ class SkillTests(MemoryTestCase):
         "memory_branch",
         "memory_inspect",
         "memory_inspect_done",
+        "memory_begin",
+        "memory_accept",
+        "memory_reject",
+        "memory_suspend",
+        "memory_resume",
+        "memory_backtrack",
+        "memory_check",
     )
 
     def test_install_writes_skill_with_references(self) -> None:

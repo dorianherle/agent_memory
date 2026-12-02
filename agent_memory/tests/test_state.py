@@ -143,9 +143,11 @@ class StateTests(MemoryTestCase):
 
         auth_text = self.memory.render_packet("authentication timeout")
         invoice_text = self.memory.render_packet("invoice export csv")
-        self.assertIn(auth[:8], auth_text)
-        self.assertNotIn(invoice[:8], auth_text)
-        self.assertIn(invoice[:8], invoice_text)
+        auth_related = auth_text.split("## Related\n", 1)[1].split("\n\n## ", 1)[0]
+        invoice_related = invoice_text.split("## Related\n", 1)[1].split("\n\n## ", 1)[0]
+        self.assertIn(auth[:8], auth_related)
+        self.assertNotIn(invoice[:8], auth_related)
+        self.assertIn(invoice[:8], invoice_related)
 
     def test_packet_shows_inspect_banner(self) -> None:
         a = self.save("step a")

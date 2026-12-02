@@ -152,12 +152,158 @@ def _build_server():
             {"action": "branch", "id": id, "name": name, "label": label},
         )
 
+    @mcp.tool()
+    def memory_begin(
+        intent: str | None = None,
+        trying: str | None = None,
+        context: str | None = None,
+        agent: str | None = None,
+    ) -> str:
+        """Establish or confirm the baseline recovery checkpoint before starting an experiment."""
+        return call_tool(
+            get_shared_memory(),
+            "memory",
+            {
+                "action": "begin",
+                "text": intent,
+                "trying": trying,
+                "context": context,
+                "agent": agent,
+            },
+        )
+
+    @mcp.tool()
+    def memory_accept(
+        text: str,
+        evidence: str | None = None,
+        alternatives: list[str] | None = None,
+        tried: str | None = None,
+        exhaust: list[str] | None = None,
+        context: str | None = None,
+        files: list[str] | None = None,
+        allow_empty: bool | None = None,
+        force: bool = False,
+        agent: str | None = None,
+    ) -> str:
+        """Promote validated workspace progress to the active recovery checkpoint."""
+        return call_tool(
+            get_shared_memory(),
+            "memory",
+            {
+                "action": "accept",
+                "text": text,
+                "evidence": evidence,
+                "alternatives": alternatives,
+                "tried": tried,
+                "exhaust": exhaust,
+                "context": context,
+                "files": files,
+                "allow_empty": allow_empty,
+                "force": force,
+                "agent": agent,
+            },
+        )
+
+    @mcp.tool()
+    def memory_reject(
+        reason: str,
+        evidence: str | None = None,
+        tried: str | None = None,
+        exhausted: bool = False,
+        exhaust: list[str] | None = None,
+        alternatives: list[str] | None = None,
+        context: str | None = None,
+        agent: str | None = None,
+    ) -> str:
+        """Snapshot a failed experiment and automatically restore the active checkpoint (no commit id needed)."""
+        return call_tool(
+            get_shared_memory(),
+            "memory",
+            {
+                "action": "reject",
+                "reason": reason,
+                "evidence": evidence,
+                "tried": tried,
+                "exhausted": exhausted,
+                "exhaust": exhaust,
+                "alternatives": alternatives,
+                "context": context,
+                "agent": agent,
+            },
+        )
+
+    @mcp.tool()
+    def memory_suspend(
+        text: str,
+        trying: str | None = None,
+        context: str | None = None,
+        restore_checkpoint: bool = False,
+        agent: str | None = None,
+    ) -> str:
+        """Preserve interrupted in-progress work without marking it failed."""
+        return call_tool(
+            get_shared_memory(),
+            "memory",
+            {
+                "action": "suspend",
+                "text": text,
+                "trying": trying,
+                "context": context,
+                "restore_checkpoint": restore_checkpoint,
+                "agent": agent,
+            },
+        )
+
+    @mcp.tool()
+    def memory_resume(id: str | None = None) -> str:
+        """Load a suspended workspace snapshot back into the working tree."""
+        return call_tool(
+            get_shared_memory(),
+            "memory",
+            {"action": "resume", "id": id},
+        )
+
+    @mcp.tool()
+    def memory_backtrack(
+        reason: str | None = None,
+        exhausted: bool | None = None,
+        id: str | None = None,
+        agent: str | None = None,
+    ) -> str:
+        """Archive the current checkpoint and return to an earlier checkpoint when alternatives are exhausted."""
+        return call_tool(
+            get_shared_memory(),
+            "memory",
+            {
+                "action": "backtrack",
+                "reason": reason,
+                "exhausted": exhausted,
+                "id": id,
+                "agent": agent,
+            },
+        )
+
+    @mcp.tool()
+    def memory_check(context: str | None = None) -> str:
+        """Check whether the current workspace + evaluation context duplicates a prior failed experiment."""
+        return call_tool(
+            get_shared_memory(),
+            "memory",
+            {"action": "check", "context": context},
+        )
+
     return mcp
 
 
 def main() -> None:
-    remember_root()
+    root = remember_root()
     _strip_root_argv()
+    try:
+        from agent_memory.live import ensure_live_server
+
+        ensure_live_server(root)
+    except Exception:
+        pass
     _build_server().run()
 
 

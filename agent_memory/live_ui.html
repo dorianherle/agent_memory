@@ -339,10 +339,15 @@
       align-items: center;
       justify-content: center;
       z-index: 20;
-      opacity: 0;
-      transition: opacity 160ms ease, background 160ms ease;
+      opacity: 0.42;
+      transition: opacity 160ms ease, background 160ms ease, border-color 160ms ease, color 160ms ease;
     }
-    .gap-btn:hover, .gap-btn:focus { opacity: 1; }
+    .graph-wrap:hover .gap-btn { opacity: 0.8; }
+    .gap-btn:hover, .gap-btn:focus {
+      opacity: 1;
+      border-color: var(--primary);
+      color: var(--primary);
+    }
     .gap-btn.is-open {
       opacity: 1;
       background: var(--primary);

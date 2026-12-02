@@ -1,6 +1,7 @@
 from agent_memory.core import HANDOFF_KEY, Memory, active_goal, is_goal, is_guardrail
 from agent_memory.prompt import (
     FIND_DEFAULT_K,
+    _headline,
     _transcript,
     render_find,
     render_timeline,
@@ -16,6 +17,13 @@ ACTIONS = (
     "inspect",
     "inspect_done",
     "graph",
+    "begin",
+    "accept",
+    "reject",
+    "suspend",
+    "resume",
+    "backtrack",
+    "check",
 )
 
 MEMORY_TOOL = {
@@ -24,10 +32,13 @@ MEMORY_TOOL = {
         "name": "memory",
         "strict": False,
         "description": (
-            "Project memory notebook. Actions: "
-            "save (role='note'|'handoff'|'goal'|'guardrail', or summary=true to fold recent steps); "
-            "find (headlines by default; full=true or ids= for uncut bodies); "
-            "history; delete; branch/inspect (restores snapshot files; inspect_done returns); graph."
+            "Project memory & transactional experimentation engine. "
+            "Experiment actions: begin (establish baseline), accept (promote verified progress to checkpoint with evidence & alternatives), "
+            "reject (snapshot failed attempt & automatically restore checkpoint; no commit id needed), "
+            "suspend / resume (pause or continue unfinished work without marking failed), "
+            "backtrack (return to earlier checkpoint when current frontier is exhausted), "
+            "check (detect duplicate prior experiments before execution). "
+            "Notebook actions: save, find, history, delete, branch, inspect, inspect_done, graph."
         ),
         "parameters": {
             "type": "object",
@@ -39,7 +50,53 @@ MEMORY_TOOL = {
                 },
                 "text": {
                     "type": ["string", "null"],
-                    "description": "save: note body. find: case-insensitive substring match.",
+                    "description": "accept / save / suspend / begin: checkpoint summary, note body, WIP state, or experiment intent. find: substring match.",
+                },
+                "reason": {
+                    "type": ["string", "null"],
+                    "description": "reject / backtrack: explanation of why the experiment failed or why backtracking.",
+                },
+                "evidence": {
+                    "type": ["string", "null"],
+                    "description": "accept / reject: concrete tool/test output supporting validity or failure (kept distinct from agent assertions).",
+                },
+                "alternatives": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                    "description": "accept / reject / save: unexplored alternatives observed at the checkpoint (e.g. ['West', 'East']).",
+                },
+                "tried": {
+                    "type": ["string", "null"],
+                    "description": "accept / reject / begin / suspend: which frontier alternative was attempted or is under investigation.",
+                },
+                "trying": {
+                    "type": ["string", "null"],
+                    "description": "Alias for 'tried' on begin / suspend.",
+                },
+                "exhausted": {
+                    "type": ["boolean", "null"],
+                    "description": "reject / backtrack: true ONLY when the entire tried alternative has been proven impossible (defaults to false -> partially_explored).",
+                },
+                "exhaust": {
+                    "type": ["array", "null"],
+                    "items": {"type": "string"},
+                    "description": "accept / reject: list of frontier alternatives proven completely exhausted.",
+                },
+                "context": {
+                    "type": ["string", "object", "null"],
+                    "description": "begin / accept / reject / suspend / check: optional evaluation context or solver/test config for duplicate detection.",
+                },
+                "restore_checkpoint": {
+                    "type": ["boolean", "null"],
+                    "description": "suspend only: true to rewind working files to the checkpoint after saving suspended WIP (default false keeps WIP in workspace).",
+                },
+                "allow_empty": {
+                    "type": ["boolean", "null"],
+                    "description": "accept only: true to allow creating a checkpoint when no workspace files changed.",
+                },
+                "force": {
+                    "type": ["boolean", "null"],
+                    "description": "accept only: true to override the duplicate-rejected-workspace guard (e.g. nondeterministic runs).",
                 },
                 "role": {
                     "type": ["string", "null"],
@@ -52,7 +109,7 @@ MEMORY_TOOL = {
                 "files": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
-                    "description": "save only: relative file paths this note depends on (for [stale] tracking).",
+                    "description": "save / accept: relative file paths this entry depends on (for [stale] tracking).",
                 },
                 "handoff": {
                     "type": ["boolean", "null"],
@@ -82,7 +139,7 @@ MEMORY_TOOL = {
                 },
                 "id": {
                     "type": ["string", "null"],
-                    "description": "branch / inspect: target snapshot commit id.",
+                    "description": "branch / inspect / resume / backtrack: target snapshot commit id (optional on resume and backtrack).",
                 },
                 "name": {
                     "type": ["string", "null"],
@@ -102,7 +159,7 @@ MEMORY_TOOL = {
                 },
                 "agent": {
                     "type": ["string", "null"],
-                    "description": "save only: writer label (defaults to AGENT_MEMORY_AGENT or 'agent').",
+                    "description": "save / accept / reject / suspend: writer label (defaults to AGENT_MEMORY_AGENT or 'agent').",
                 },
             },
             "required": ["action"],
@@ -142,6 +199,22 @@ def _require(arguments: dict, *keys: str) -> None:
         )
 
 
+def _frontier_summary(memory: Memory, checkpoint_id: str) -> str:
+    frontier = memory._catalog.frontier_for_checkpoint(
+        checkpoint_id, memory._home_branch()
+    )
+    if not frontier:
+        return ""
+    open_labels = [
+        f"{f['label']} ({f['status'].replace('_', ' ')})"
+        for f in frontier
+        if f["status"] in ("unexplored", "in_progress", "partially_explored")
+    ]
+    if open_labels:
+        return " Open frontier: " + ", ".join(open_labels[:5]) + "."
+    return " All recorded alternatives at this checkpoint are exhausted (call backtrack if an earlier checkpoint exists)."
+
+
 def _run_action(memory: Memory, arguments: dict) -> str:
     action = arguments.get("action")
     if action not in ACTIONS:
@@ -149,6 +222,105 @@ def _run_action(memory: Memory, arguments: dict) -> str:
             f"unknown action {action!r}; "
             f"expected one of: {', '.join(ACTIONS)}"
         )
+    if action == "begin":
+        intent = arguments.get("text") or arguments.get("reason")
+        trying = arguments.get("trying") or arguments.get("tried")
+        cp = memory.begin(
+            intent=intent,
+            trying=trying,
+            context=arguments.get("context"),
+            agent=arguments.get("agent"),
+        )
+        return (
+            f"Active checkpoint ready: {_headline(cp, 80)}."
+            f"{_frontier_summary(memory, cp.id)}"
+        )
+    if action == "accept":
+        text = arguments.get("text") or arguments.get("reason")
+        if not (text or "").strip():
+            raise ValueError("missing required argument(s) for this action: text")
+        cid = memory.accept(
+            text,
+            evidence=arguments.get("evidence"),
+            alternatives=arguments.get("alternatives"),
+            tried=arguments.get("tried") or arguments.get("trying"),
+            exhaust=arguments.get("exhaust"),
+            context=arguments.get("context"),
+            files=arguments.get("files"),
+            allow_empty=arguments.get("allow_empty"),
+            force=bool(arguments.get("force") or False),
+            agent=arguments.get("agent"),
+        )
+        cp = memory._item(cid)
+        ev_note = "" if arguments.get("evidence") else " (note: no tool evidence supplied)"
+        return (
+            f"Accepted checkpoint: {_headline(cp, 80)}{ev_note}."
+            f"{_frontier_summary(memory, cid)}"
+        )
+    if action == "reject":
+        reason = arguments.get("reason") or arguments.get("text")
+        if not (reason or "").strip():
+            raise ValueError("missing required argument(s) for this action: reason")
+        restored = memory.reject(
+            reason,
+            evidence=arguments.get("evidence"),
+            tried=arguments.get("tried") or arguments.get("trying"),
+            exhausted=bool(arguments.get("exhausted") or False),
+            exhaust=arguments.get("exhaust"),
+            alternatives=arguments.get("alternatives"),
+            context=arguments.get("context"),
+            agent=arguments.get("agent"),
+        )
+        return (
+            f"Rejected experiment and restored workspace to checkpoint: {_headline(restored, 80)}."
+            f"{_frontier_summary(memory, restored.id)}"
+        )
+    if action == "suspend":
+        text = arguments.get("text") or arguments.get("reason")
+        if not (text or "").strip():
+            raise ValueError("missing required argument(s) for this action: text")
+        restore_cp = bool(arguments.get("restore_checkpoint") or False)
+        memory.suspend(
+            text,
+            trying=arguments.get("trying") or arguments.get("tried"),
+            context=arguments.get("context"),
+            restore_checkpoint=restore_cp,
+            agent=arguments.get("agent"),
+        )
+        if restore_cp:
+            cp = memory.active_checkpoint()
+            cp_label = _headline(cp, 80) if cp else "checkpoint"
+            return f"Suspended in-progress work and restored workspace to: {cp_label} (call resume to load later)."
+        return "Suspended in-progress snapshot (workspace edits kept in place; recovery checkpoint preserved)."
+    if action == "resume":
+        resumed = memory.resume(arguments.get("id"))
+        return f"Resumed suspended work into workspace: {_headline(resumed, 80)}."
+    if action == "backtrack":
+        reason = arguments.get("reason") or arguments.get("text")
+        target = memory.backtrack(
+            reason=reason,
+            exhausted=arguments.get("exhausted"),
+            to=arguments.get("id"),
+            agent=arguments.get("agent"),
+        )
+        return (
+            f"Backtracked and restored workspace to earlier checkpoint: {_headline(target, 80)}."
+            f"{_frontier_summary(memory, target.id)}"
+        )
+    if action == "check":
+        info = memory.check_experiment(context=arguments.get("context"))
+        if info["checkpoint_id"] is None:
+            return "No active checkpoint yet."
+        if info["unmodified"] and not info["matches"]:
+            return "Workspace is clean/unmodified relative to the current checkpoint."
+        if not info["matches"]:
+            return "No matching prior experiment at the current checkpoint."
+        top = info["matches"][0]
+        head = (top["message"] or "").splitlines()[0][:100]
+        outcome = top["outcome"]
+        ev = f" (evidence: {top['evidence'][:60]})" if top.get("evidence") else ""
+        prefix = "DUPLICATE REJECTED STATE" if info["duplicate"] else f"Matches prior {outcome} state"
+        return f"{prefix}: {head}{ev}"
     if action == "save":
         _require(arguments, "text")
         payload = dict(arguments.get("payload") or {})
@@ -158,6 +330,10 @@ def _run_action(memory: Memory, arguments: dict) -> str:
         files = arguments.get("files")
         if files:
             payload["files"] = [str(f) for f in files if str(f).strip()]
+        if arguments.get("alternatives"):
+            payload["alternatives"] = [
+                str(a).strip() for a in arguments["alternatives"] if str(a).strip()
+            ]
         if arguments.get("handoff"):
             payload[HANDOFF_KEY] = True
         agent = arguments.get("agent")

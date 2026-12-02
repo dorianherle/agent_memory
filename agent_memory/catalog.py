@@ -10,10 +10,19 @@ from pathlib import Path
 from agent_memory.git_ops import FileHistory, build_unique_basenames
 from agent_memory.vector_store import VectorStoreMixin, _chunks, locked, vector_bytes
 
-__all__ = ["CATALOG_FILE", "Catalog", "canonical_document", "content_hash", "locked", "vector_bytes"]
+__all__ = [
+    "CATALOG_FILE",
+    "Catalog",
+    "canonical_context_hash",
+    "canonical_document",
+    "content_hash",
+    "locked",
+    "normalize_label",
+    "vector_bytes",
+]
 
 CATALOG_FILE = "catalog.sqlite3"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
 _FTS_STOP = frozenset(
     "a an and are as at be by can do for from has have how in into is it its "
@@ -24,6 +33,25 @@ _FTS_STOP = frozenset(
 
 def content_hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def normalize_label(text: str | None) -> str:
+    return " ".join((text or "").strip().split()).casefold()
+
+
+def canonical_context_hash(context) -> tuple[str, str]:
+    """Return ``(sha256_hex_or_empty, short_display_label)`` for an evaluation context."""
+    if context is None:
+        return "", ""
+    if isinstance(context, str):
+        cleaned = " ".join(context.strip().split())
+        if not cleaned:
+            return "", ""
+        return content_hash(cleaned), cleaned[:160]
+    serialized = json.dumps(context, sort_keys=True, separators=(",", ":"))
+    if not serialized or serialized in ("{}", "null", '""'):
+        return "", ""
+    return content_hash(serialized), serialized[:160]
 
 
 def canonical_document(message: str, payload: dict) -> str:
@@ -96,6 +124,7 @@ class Catalog(VectorStoreMixin):
             );
             CREATE TABLE IF NOT EXISTS memories (
                 id TEXT PRIMARY KEY,
+                tree_id TEXT NOT NULL DEFAULT '',
                 message TEXT NOT NULL,
                 payload TEXT NOT NULL,
                 committed_us INTEGER NOT NULL,
@@ -111,6 +140,46 @@ class Catalog(VectorStoreMixin):
                 ON memories(content_id);
             CREATE INDEX IF NOT EXISTS memories_target_idx
                 ON memories(target_id) WHERE target_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS experiments (
+                memory_id TEXT PRIMARY KEY REFERENCES memories(id),
+                base_id TEXT,
+                tree_id TEXT NOT NULL DEFAULT '',
+                context_hash TEXT NOT NULL DEFAULT '',
+                context_label TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL,
+                is_checkpoint INTEGER NOT NULL DEFAULT 0,
+                is_baseline INTEGER NOT NULL DEFAULT 0,
+                verified INTEGER NOT NULL DEFAULT 0,
+                evidence TEXT,
+                tried TEXT,
+                norm_tried TEXT,
+                exhausted INTEGER NOT NULL DEFAULT 0,
+                resumed_from TEXT,
+                backtracked_from TEXT,
+                committed_us INTEGER NOT NULL,
+                sequence INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS experiments_base_idx
+                ON experiments(base_id, outcome, sequence);
+            CREATE INDEX IF NOT EXISTS experiments_fingerprint_idx
+                ON experiments(base_id, tree_id, context_hash, outcome);
+            CREATE TABLE IF NOT EXISTS checkpoint_alternatives (
+                checkpoint_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                norm_label TEXT NOT NULL,
+                source_memory_id TEXT NOT NULL,
+                PRIMARY KEY (checkpoint_id, norm_label)
+            );
+            CREATE INDEX IF NOT EXISTS checkpoint_alternatives_order_idx
+                ON checkpoint_alternatives(checkpoint_id, position);
+            CREATE TABLE IF NOT EXISTS checkpoint_exhaustions (
+                checkpoint_id TEXT NOT NULL,
+                norm_label TEXT NOT NULL,
+                label TEXT NOT NULL,
+                source_memory_id TEXT NOT NULL,
+                PRIMARY KEY (checkpoint_id, norm_label, source_memory_id)
+            );
             CREATE TABLE IF NOT EXISTS parents (
                 child_id TEXT NOT NULL,
                 position INTEGER NOT NULL,
@@ -241,19 +310,22 @@ class Catalog(VectorStoreMixin):
                 ).fetchone()["id"]
                 is_transcript, is_goal, is_guardrail = _payload_flags(payload)
                 next_seq = sequence + 1
+                tree_id = str(record.get("tree_id") or "")
+                committed_us = int(record["datetime"].timestamp() * 1_000_000)
                 cur = self.connection.execute(
                     """
                     INSERT OR IGNORE INTO memories(
-                        id, message, payload, committed_us, sequence,
+                        id, tree_id, message, payload, committed_us, sequence,
                         content_id, kind, target_id,
                         is_transcript, is_goal, is_guardrail
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record["id"],
+                        tree_id,
                         record["message"],
                         json.dumps(payload, sort_keys=True),
-                        int(record["datetime"].timestamp() * 1_000_000),
+                        committed_us,
                         next_seq,
                         content_id,
                         record["kind"],
@@ -268,6 +340,135 @@ class Catalog(VectorStoreMixin):
                 sequence = next_seq
                 mem_rowid = cur.lastrowid
                 mem_id = record["id"]
+
+                raw_outcome = payload.get("outcome")
+                is_checkpoint = int(bool(payload.get("checkpoint")))
+                if raw_outcome in ("accepted", "rejected", "suspended") or is_checkpoint:
+                    eff_outcome = (
+                        raw_outcome
+                        if raw_outcome in ("accepted", "rejected", "suspended")
+                        else "accepted"
+                    )
+                    base_id = str(payload["base_id"]).strip() if payload.get("base_id") else None
+                    ctx_hash, ctx_label = canonical_context_hash(payload.get("context"))
+                    ev_raw = payload.get("evidence")
+                    evidence = (
+                        str(ev_raw).strip()
+                        if isinstance(ev_raw, str) and str(ev_raw).strip()
+                        else None
+                    )
+                    tried_raw = payload.get("tried")
+                    tried = (
+                        str(tried_raw).strip()
+                        if isinstance(tried_raw, str) and str(tried_raw).strip()
+                        else None
+                    )
+                    norm_tried = normalize_label(tried) if tried else None
+                    exhausted = int(bool(payload.get("exhausted")))
+                    is_baseline = int(bool(payload.get("baseline")))
+                    verified = int(bool(payload.get("verified")))
+                    resumed_from = (
+                        str(payload["resumed_from"]).strip()
+                        if payload.get("resumed_from")
+                        else None
+                    )
+                    backtracked_from = (
+                        str(payload["backtracked_from"]).strip()
+                        if payload.get("backtracked_from")
+                        else None
+                    )
+                    self.connection.execute(
+                        """
+                        INSERT OR REPLACE INTO experiments(
+                            memory_id, base_id, tree_id, context_hash, context_label,
+                            outcome, is_checkpoint, is_baseline, verified, evidence,
+                            tried, norm_tried, exhausted, resumed_from, backtracked_from,
+                            committed_us, sequence
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mem_id,
+                            base_id,
+                            tree_id,
+                            ctx_hash,
+                            ctx_label,
+                            eff_outcome,
+                            is_checkpoint,
+                            is_baseline,
+                            verified,
+                            evidence,
+                            tried,
+                            norm_tried,
+                            exhausted,
+                            resumed_from,
+                            backtracked_from,
+                            committed_us,
+                            sequence,
+                        ),
+                    )
+                    if exhausted and base_id and norm_tried and tried:
+                        self.connection.execute(
+                            """
+                            INSERT OR IGNORE INTO checkpoint_exhaustions(
+                                checkpoint_id, norm_label, label, source_memory_id
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (base_id, norm_tried, tried, mem_id),
+                        )
+                else:
+                    eff_outcome = ""
+                    base_id = str(payload["base_id"]).strip() if payload.get("base_id") else None
+
+                raw_alts = payload.get("alternatives")
+                if isinstance(raw_alts, list) and raw_alts:
+                    alt_cp = (
+                        mem_id
+                        if (is_checkpoint or eff_outcome == "accepted")
+                        else (payload.get("checkpoint_id") or base_id)
+                    )
+                    if alt_cp:
+                        base_pos = self.connection.execute(
+                            "SELECT COALESCE(MAX(position), -1) + 1 FROM checkpoint_alternatives WHERE checkpoint_id = ?",
+                            (str(alt_cp),),
+                        ).fetchone()[0]
+                        offset = 0
+                        for entry in raw_alts:
+                            label = str(entry or "").strip()
+                            norm = normalize_label(label)
+                            if not norm:
+                                continue
+                            ins = self.connection.execute(
+                                """
+                                INSERT OR IGNORE INTO checkpoint_alternatives(
+                                    checkpoint_id, position, label, norm_label, source_memory_id
+                                ) VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (str(alt_cp), base_pos + offset, label, norm, mem_id),
+                            )
+                            if ins.rowcount:
+                                offset += 1
+
+                raw_exhaust = payload.get("exhaust")
+                if isinstance(raw_exhaust, list) and raw_exhaust:
+                    ex_cp = (
+                        payload.get("exhaust_at")
+                        or base_id
+                        or (mem_id if is_checkpoint else None)
+                    )
+                    if ex_cp:
+                        for entry in raw_exhaust:
+                            label = str(entry or "").strip()
+                            norm = normalize_label(label)
+                            if not norm:
+                                continue
+                            self.connection.execute(
+                                """
+                                INSERT OR IGNORE INTO checkpoint_exhaustions(
+                                    checkpoint_id, norm_label, label, source_memory_id
+                                ) VALUES (?, ?, ?, ?)
+                                """,
+                                (str(ex_cp), norm, label, mem_id),
+                            )
                 if record["parents"]:
                     self.connection.executemany(
                         "INSERT INTO parents VALUES (?, ?, ?)",
@@ -674,3 +875,344 @@ class Catalog(VectorStoreMixin):
     ) -> list[tuple[str, float]]:
         rows = self.select(branch=branch, fts_query=query, limit=limit, **filters)
         return [(row["id"], -float(row["fts_rank"])) for row in rows]
+
+    def _not_deleted_sql(self, alias: str = "memories") -> str:
+        return (
+            f"NOT EXISTS ("
+            f"SELECT 1 FROM memories del "
+            f"WHERE del.target_id = {alias}.id "
+            f"AND del.kind IN ('delete', 'supersede')"
+            f")"
+        )
+
+    @locked
+    def has_experiments(self) -> bool:
+        row = self.connection.execute(
+            f"""
+            SELECT 1
+            FROM experiments
+            JOIN memories ON memories.id = experiments.memory_id
+            WHERE memories.kind != 'delete'
+              AND {self._not_deleted_sql('memories')}
+            LIMIT 1
+            """
+        ).fetchone()
+        return row is not None
+
+    @locked
+    def global_directives(self) -> tuple[sqlite3.Row | None, list[sqlite3.Row]]:
+        """Return ``(latest_goal, active_guardrails)`` across reachable refs so rollbacks keep directives."""
+        goal = self.connection.execute(
+            f"""
+            SELECT memories.*
+            FROM memories
+            WHERE memories.is_goal = 1
+              AND memories.kind != 'delete'
+              AND EXISTS (SELECT 1 FROM ref_memories rm WHERE rm.memory_id = memories.id)
+              AND {self._not_deleted_sql('memories')}
+            ORDER BY memories.committed_us DESC, memories.sequence DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        guardrails = self.connection.execute(
+            f"""
+            SELECT memories.*
+            FROM memories
+            WHERE memories.is_guardrail = 1
+              AND memories.kind != 'delete'
+              AND EXISTS (SELECT 1 FROM ref_memories rm WHERE rm.memory_id = memories.id)
+              AND {self._not_deleted_sql('memories')}
+            ORDER BY memories.committed_us DESC, memories.sequence DESC
+            """
+        ).fetchall()
+        return goal, guardrails
+
+    @locked
+    def checkpoint_chain(self, branch: str) -> list[sqlite3.Row]:
+        """Return ordered accepted checkpoints reachable on ``branch`` (oldest first)."""
+        return self.connection.execute(
+            f"""
+            SELECT memories.*, experiments.base_id, experiments.evidence,
+                   experiments.tried, experiments.norm_tried, experiments.is_baseline,
+                   experiments.verified, experiments.context_hash, experiments.context_label
+            FROM experiments
+            JOIN memories ON memories.id = experiments.memory_id
+            JOIN ref_memories scope ON scope.memory_id = memories.id
+                AND scope.ref_name = ?
+            WHERE experiments.is_checkpoint = 1
+              AND experiments.outcome = 'accepted'
+              AND memories.kind != 'delete'
+              AND {self._not_deleted_sql('memories')}
+            ORDER BY memories.committed_us ASC, memories.sequence ASC
+            """,
+            (branch,),
+        ).fetchall()
+
+    @locked
+    def rejected_for_checkpoint(self, base_id: str) -> list[dict]:
+        """Return deduplicated cross-branch ``rejected`` experiments anchored to ``base_id``."""
+        rows = self.connection.execute(
+            f"""
+            SELECT memories.id, memories.message, memories.payload, memories.committed_us,
+                   experiments.tree_id, experiments.context_hash, experiments.context_label,
+                   experiments.evidence, experiments.tried, experiments.norm_tried,
+                   experiments.exhausted, experiments.backtracked_from, experiments.sequence
+            FROM experiments
+            JOIN memories ON memories.id = experiments.memory_id
+            WHERE experiments.base_id = ?
+              AND experiments.outcome = 'rejected'
+              AND memories.kind != 'delete'
+              AND EXISTS (SELECT 1 FROM ref_memories rm WHERE rm.memory_id = memories.id)
+              AND {self._not_deleted_sql('memories')}
+            ORDER BY experiments.sequence ASC
+            """,
+            (base_id,),
+        ).fetchall()
+        by_key: dict[tuple[str, str, str, str], dict] = {}
+        ordered_keys: list[tuple[str, str, str, str]] = []
+        for r in rows:
+            headline = normalize_label((r["message"] or "").split("\n", 1)[0])
+            dedupe_key = (
+                r["tree_id"] or "",
+                r["context_hash"] or "",
+                r["norm_tried"] or "",
+                headline if not r["tree_id"] else "",
+            )
+            entry = {
+                "id": r["id"],
+                "message": r["message"],
+                "tree_id": r["tree_id"],
+                "context_hash": r["context_hash"],
+                "context_label": r["context_label"],
+                "evidence": r["evidence"],
+                "tried": r["tried"],
+                "norm_tried": r["norm_tried"],
+                "exhausted": bool(r["exhausted"]),
+                "backtracked_from": r["backtracked_from"],
+                "sequence": r["sequence"],
+                "repeat_count": 1,
+            }
+            if dedupe_key in by_key:
+                prev = by_key[dedupe_key]
+                entry["repeat_count"] = prev["repeat_count"] + 1
+                if not entry["evidence"] and prev["evidence"]:
+                    entry["evidence"] = prev["evidence"]
+                if not entry["exhausted"] and prev["exhausted"]:
+                    entry["exhausted"] = True
+                by_key[dedupe_key] = entry
+            else:
+                by_key[dedupe_key] = entry
+                ordered_keys.append(dedupe_key)
+        return [by_key[k] for k in ordered_keys]
+
+    @locked
+    def suspended_for_checkpoint(self, base_id: str) -> list[dict]:
+        """Return unresolved cross-branch ``suspended`` experiments anchored to ``base_id`` (newest first)."""
+        rows = self.connection.execute(
+            f"""
+            SELECT memories.id, memories.message, memories.committed_us,
+                   experiments.tree_id, experiments.context_hash, experiments.context_label,
+                   experiments.tried, experiments.norm_tried, experiments.sequence
+            FROM experiments
+            JOIN memories ON memories.id = experiments.memory_id
+            WHERE experiments.base_id = ?
+              AND experiments.outcome = 'suspended'
+              AND memories.kind != 'delete'
+              AND EXISTS (SELECT 1 FROM ref_memories rm WHERE rm.memory_id = memories.id)
+              AND {self._not_deleted_sql('memories')}
+              AND NOT EXISTS (
+                  SELECT 1 FROM experiments later
+                  JOIN memories lm ON lm.id = later.memory_id
+                  WHERE later.resumed_from = memories.id
+                    AND later.outcome IN ('accepted', 'rejected', 'suspended')
+                    AND lm.kind != 'delete'
+                    AND {self._not_deleted_sql('lm')}
+              )
+              AND (
+                  experiments.norm_tried IS NULL
+                  OR NOT EXISTS (
+                      SELECT 1 FROM checkpoint_exhaustions ce
+                      JOIN memories src ON src.id = ce.source_memory_id
+                      WHERE ce.checkpoint_id = experiments.base_id
+                        AND ce.norm_label = experiments.norm_tried
+                        AND src.kind != 'delete'
+                        AND {self._not_deleted_sql('src')}
+                  )
+              )
+            ORDER BY experiments.sequence DESC
+            """,
+            (base_id,),
+        ).fetchall()
+        seen_trees: set[tuple[str, str]] = set()
+        result: list[dict] = []
+        for r in rows:
+            tkey = (r["tree_id"] or r["id"], r["context_hash"] or "")
+            if tkey in seen_trees:
+                continue
+            seen_trees.add(tkey)
+            result.append(
+                {
+                    "id": r["id"],
+                    "message": r["message"],
+                    "tree_id": r["tree_id"],
+                    "context_hash": r["context_hash"],
+                    "context_label": r["context_label"],
+                    "tried": r["tried"],
+                    "norm_tried": r["norm_tried"],
+                    "sequence": r["sequence"],
+                }
+            )
+        return result
+
+    @locked
+    def frontier_for_checkpoint(
+        self,
+        checkpoint_id: str,
+        active_branch: str,
+        *,
+        active_trying: str | None = None,
+    ) -> list[dict]:
+        """Derive the 5-state status for every alternative registered at ``checkpoint_id``.
+
+        Statuses: ``unexplored``, ``in_progress``, ``partially_explored``, ``exhausted``, ``resolved``.
+        """
+        alts = self.connection.execute(
+            f"""
+            SELECT checkpoint_alternatives.label, checkpoint_alternatives.norm_label,
+                   checkpoint_alternatives.position
+            FROM checkpoint_alternatives
+            JOIN memories src ON src.id = checkpoint_alternatives.source_memory_id
+            WHERE checkpoint_alternatives.checkpoint_id = ?
+              AND src.kind != 'delete'
+              AND {self._not_deleted_sql('src')}
+            ORDER BY checkpoint_alternatives.position ASC
+            """,
+            (checkpoint_id,),
+        ).fetchall()
+        if not alts:
+            return []
+
+        exhausted_norms = {
+            r["norm_label"]
+            for r in self.connection.execute(
+                f"""
+                SELECT ce.norm_label
+                FROM checkpoint_exhaustions ce
+                JOIN memories src ON src.id = ce.source_memory_id
+                WHERE ce.checkpoint_id = ?
+                  AND src.kind != 'delete'
+                  AND {self._not_deleted_sql('src')}
+                """,
+                (checkpoint_id,),
+            ).fetchall()
+        }
+
+        resolved_norms = {
+            r["norm_tried"]
+            for r in self.connection.execute(
+                f"""
+                SELECT experiments.norm_tried
+                FROM experiments
+                JOIN memories ON memories.id = experiments.memory_id
+                JOIN ref_memories scope ON scope.memory_id = memories.id
+                    AND scope.ref_name = ?
+                WHERE experiments.base_id = ?
+                  AND experiments.outcome = 'accepted'
+                  AND experiments.norm_tried IS NOT NULL
+                  AND memories.kind != 'delete'
+                  AND {self._not_deleted_sql('memories')}
+                """,
+                (active_branch, checkpoint_id),
+            ).fetchall()
+        }
+
+        rejected_counts: dict[str, int] = {}
+        for r in self.connection.execute(
+            f"""
+            SELECT experiments.norm_tried, COUNT(*) AS cnt
+            FROM experiments
+            JOIN memories ON memories.id = experiments.memory_id
+            WHERE experiments.base_id = ?
+              AND experiments.outcome = 'rejected'
+              AND experiments.norm_tried IS NOT NULL
+              AND memories.kind != 'delete'
+              AND EXISTS (SELECT 1 FROM ref_memories rm WHERE rm.memory_id = memories.id)
+              AND {self._not_deleted_sql('memories')}
+            GROUP BY experiments.norm_tried
+            """,
+            (checkpoint_id,),
+        ).fetchall():
+            rejected_counts[r["norm_tried"]] = int(r["cnt"])
+
+        suspended_norms = {
+            s["norm_tried"]
+            for s in self.suspended_for_checkpoint(checkpoint_id)
+            if s["norm_tried"]
+        }
+        trying_norm = normalize_label(active_trying) if active_trying else None
+
+        entries: list[dict] = []
+        for alt in alts:
+            norm = alt["norm_label"]
+            failed_count = rejected_counts.get(norm, 0)
+            if norm in exhausted_norms:
+                status = "exhausted"
+            elif norm in resolved_norms:
+                status = "resolved"
+            elif norm == trying_norm or norm in suspended_norms:
+                status = "in_progress"
+            elif failed_count > 0:
+                status = "partially_explored"
+            else:
+                status = "unexplored"
+            entries.append(
+                {
+                    "label": alt["label"],
+                    "norm_label": norm,
+                    "status": status,
+                    "failed_count": failed_count,
+                    "position": int(alt["position"]),
+                }
+            )
+        return entries
+
+    @locked
+    def matching_experiments(
+        self,
+        base_id: str,
+        tree_id: str,
+        context_hash: str = "",
+    ) -> list[dict]:
+        """Return prior experiments matching ``(base_id, tree_id, context_hash)`` newest-first."""
+        if not base_id or not tree_id:
+            return []
+        rows = self.connection.execute(
+            f"""
+            SELECT memories.id, memories.message, experiments.outcome,
+                   experiments.evidence, experiments.tried, experiments.exhausted,
+                   experiments.context_label, experiments.sequence
+            FROM experiments
+            JOIN memories ON memories.id = experiments.memory_id
+            WHERE experiments.base_id = ?
+              AND experiments.tree_id = ?
+              AND experiments.context_hash = ?
+              AND memories.kind != 'delete'
+              AND EXISTS (SELECT 1 FROM ref_memories rm WHERE rm.memory_id = memories.id)
+              AND {self._not_deleted_sql('memories')}
+            ORDER BY experiments.sequence DESC
+            """,
+            (base_id, tree_id, context_hash),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "message": r["message"],
+                "outcome": r["outcome"],
+                "evidence": r["evidence"],
+                "tried": r["tried"],
+                "exhausted": bool(r["exhausted"]),
+                "context_label": r["context_label"],
+                "sequence": r["sequence"],
+            }
+            for r in rows
+        ]

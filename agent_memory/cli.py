@@ -51,7 +51,40 @@ def main(argv: list[str] | None = None) -> None:
         help="Never prompt; require --gemini-api-key / env / .env or --skip-gemini",
     )
 
+    ui = sub.add_parser(
+        "ui",
+        aliases=["live"],
+        help="Launch the live commit-graph & snapshot inspector UI",
+    )
+    ui.add_argument(
+        "project",
+        nargs="?",
+        default=".",
+        help="Project root (default: current directory)",
+    )
+    ui.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Port to bind on 127.0.0.1 (default: 8765 or next free port)",
+    )
+    ui.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Do not automatically open the browser",
+    )
+
     args = parser.parse_args(argv)
+
+    if args.command in ("ui", "live"):
+        from agent_memory.live import serve_forever
+
+        serve_forever(
+            args.project,
+            port=args.port,
+            open_browser=not args.no_open,
+        )
+        return
 
     if args.command == "cursor" and args.cursor_command == "install":
         from agent_memory.cursor.install import GeminiSetupError, install_cursor

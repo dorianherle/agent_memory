@@ -35,8 +35,8 @@ Ordinary chat is not memory. Goals and Guardrails are explicit:
 
 Query `memory_find` or `memory_history` on demand for prior decisions or dead ends.
 `[stale]` means supporting files changed: inspect current files before relying on the note.
-Call `memory_save` for dead ends, non-obvious decisions, and pre-edit checkpoints (`handoff=True`, `files=[...]`, `Next:` / `Open:` lines).
-Call `memory_summarize` when a milestone finishes. Pass `agent=<your name>` on saves.
+For structured exploration, use `memory_begin`, `memory_accept` (with `evidence` & `alternatives`), `memory_reject` (snapshots failure & restores checkpoint without a commit id), `memory_suspend` / `memory_resume` (for interrupted WIP), `memory_backtrack`, and `memory_check`.
+Call `memory_save` for general notes and handoffs (`handoff=True`, `files=[...]`, `Next:` / `Open:` lines), and `memory_summarize` when a milestone finishes. Pass `agent=<your name>` on saves.
 """.strip()
 
 

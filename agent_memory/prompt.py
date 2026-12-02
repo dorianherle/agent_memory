@@ -27,9 +27,14 @@ confirmation during /agent_memory_grill_me.
 Query memory (find / history) on demand for prior decisions, dead ends, or context.
 [stale] means supporting files changed since the note was saved: check current files first.
 Use visible ids to inspect details; full=true retrieves an uncut body.
-Call save for dead ends, non-obvious decisions, and pre-edit checkpoints; pass
-handoff=true (and files=[...]) for transfer checkpoints, and include Next:/Open: lines.
-Summarize completed milestones with summary=true; inspect/branch rewrite working files.
+For structured exploration and experiments:
+- Call memory(action="begin") (if no checkpoint exists yet) to establish a clean baseline.
+- As soon as a step or milestone is verified, write files and call memory(action="accept", text=..., evidence=..., alternatives=[...], tried=...) BEFORE extending further.
+- If an attempt fails, call memory(action="reject", reason=..., evidence=..., tried=...) — the engine snapshots the failure and automatically restores the current checkpoint (no commit id needed). Pass exhausted=true ONLY when that entire alternative is proven impossible.
+- If pausing unfinished work, call memory(action="suspend", text=..., trying=...) (and action="resume" later); never reject interrupted work.
+- If every alternative at the current checkpoint is exhausted, call memory(action="backtrack", reason=...).
+- Call memory(action="check", context=...) before expensive runs to detect duplicate failed states.
+For general notes, call memory(action="save", text=...) (handoff=true for handoffs, summary=true to fold milestones); branch/inspect remain available for manual snapshot navigation.
 """.strip()
 
 GRILL_ME_INSTRUCTIONS = """
@@ -71,7 +76,13 @@ def _format_entry(item: MemoryItem, body: str, stale: bool = False) -> str:
 
     agent = item.payload.get("agent") or DEFAULT_AGENT
     prefix = ""
-    if item.payload.get("covers"):
+    if item.payload.get("checkpoint"):
+        prefix = "Checkpoint: "
+    elif item.payload.get("outcome") == "rejected":
+        prefix = "Rejected: "
+    elif item.payload.get("outcome") == "suspended":
+        prefix = "Suspended: "
+    elif item.payload.get("covers"):
         prefix = "Summary: "
     elif is_goal(item):
         prefix = "Goal: "
@@ -315,6 +326,20 @@ def render_packet(
     add("Handoff", [handoff] if handoff else [], 440 + spare // 3)
     add("Related", related, 340 + spare // 3)
 
+    # Include the latest summary and all current unfolded commits on the active thread
+    # (skipping superseded handoffs and items already shown above).
+    thread = [
+        item
+        for item in _recent_findings(items)
+        if item.id not in seen and not item.payload.get(HANDOFF_KEY)
+    ]
+    last_summary_idx = next(
+        (i for i in range(len(thread) - 1, -1, -1) if thread[i].payload.get("covers")),
+        0,
+    )
+    active_thread = thread[last_summary_idx:]
+    add("Recent", active_thread, 140)
+
     if branches and len(branches) > 1:
         current = next((b for b in branches if b["current"]), None)
         if current:
@@ -329,6 +354,268 @@ def render_packet(
 
     if omitted:
         sections.append(f"({omitted} omitted; use memory history/find.)")
+    return "\n\n".join(sections)
+
+
+def _trim_text(text: str, max_len: int) -> str:
+    cleaned = " ".join((text or "").strip().split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 1:
+        return cleaned[:max_len]
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def render_experiment_packet(
+    *,
+    goal: MemoryItem | None,
+    guardrails: list[MemoryItem],
+    checkpoint: MemoryItem | None,
+    checkpoint_evidence: str | None = None,
+    checkpoint_is_baseline: bool = False,
+    checkpoint_verified: bool = False,
+    has_ancestor_checkpoint: bool = False,
+    rejected: list[dict] | None = None,
+    suspended: list[dict] | None = None,
+    frontier: list[dict] | None = None,
+    related: list[MemoryItem] | None = None,
+    inspecting: dict | None = None,
+    dirty_files: list[str] | None = None,
+    duplicate_warning: str | None = None,
+    active_intent: str | None = None,
+    active_trying: str | None = None,
+    query: str = "",
+    max_chars: int = 1200,
+) -> str:
+    """Compile a bounded, commit-hash-free operational briefing for experiment workflows."""
+    if max_chars < 256:
+        raise ValueError("max_chars must be at least 256")
+
+    rejected = rejected or []
+    suspended = suspended or []
+    frontier = frontier or []
+    related = related or []
+    dirty_files = dirty_files or []
+
+    # Build the frontier block up front so failure history never starves unexplored options.
+    frontier_lines: list[str] = []
+    if frontier:
+        priority = {"unexplored": 0, "in_progress": 1, "partially_explored": 2}
+        open_items = sorted(
+            (f for f in frontier if f["status"] in priority),
+            key=lambda f: (priority[f["status"]], f.get("position", 0)),
+        )
+        exhausted_items = [f for f in frontier if f["status"] == "exhausted"]
+        if open_items:
+            for item in open_items:
+                label = _trim_text(item["label"], 64)
+                st = item["status"]
+                if st == "unexplored":
+                    frontier_lines.append(f"- {label} [unexplored]")
+                elif st == "in_progress":
+                    frontier_lines.append(f"- {label} [in progress]")
+                else:
+                    cnt = item.get("failed_count", 1)
+                    noun = "attempt" if cnt == 1 else "attempts"
+                    frontier_lines.append(
+                        f"- {label} [partially explored: {cnt} failed {noun}]"
+                    )
+            if exhausted_items:
+                ex_names = ", ".join(_trim_text(e["label"], 28) for e in exhausted_items[:4])
+                frontier_lines.append(f"Exhausted here: {ex_names}")
+        elif exhausted_items:
+            if has_ancestor_checkpoint:
+                frontier_lines.append(
+                    'All recorded alternatives here are exhausted — call memory(action="backtrack", reason=...) to return to an earlier checkpoint.'
+                )
+            else:
+                frontier_lines.append(
+                    "All recorded alternatives at this initial checkpoint are marked exhausted."
+                )
+
+    frontier_block = (
+        "## Exploration frontier\n" + "\n".join(frontier_lines)
+        if frontier_lines
+        else ""
+    )
+    if len(frontier_block) > max_chars // 3:
+        # Trim frontier lines if unusually large so core state still fits
+        trimmed: list[str] = []
+        for ln in frontier_lines:
+            cand = "## Exploration frontier\n" + "\n".join(trimmed + [ln])
+            if len(cand) <= max_chars // 3:
+                trimmed.append(ln)
+            else:
+                break
+        if len(trimmed) < len(frontier_lines):
+            trimmed.append(f"(+{len(frontier_lines) - len(trimmed)} more)")
+        frontier_block = "## Exploration frontier\n" + "\n".join(trimmed) if trimmed else ""
+
+    reserved_for_frontier = (len(frontier_block) + 2) if frontier_block else 0
+    sections: list[str] = []
+    omitted = 0
+
+    def current_len() -> int:
+        return len("\n\n".join(sections))
+
+    def try_append_block(block: str, *, reserve: int = 0) -> bool:
+        if not block:
+            return False
+        sep = 2 if sections else 0
+        footer_pad = 42 if omitted else 0
+        if current_len() + sep + len(block) + reserve + footer_pad <= max_chars:
+            sections.append(block)
+            return True
+        return False
+
+    if inspecting:
+        try_append_block(
+            f"INSPECTING [{inspecting['id'][:8]}]: files rewound; inspect_done returns.",
+            reserve=reserved_for_frontier,
+        )
+
+    if goal is not None:
+        goal_text = _excerpt(goal, query, min(220, max_chars // 3))
+        if goal_text:
+            try_append_block(f"## Goal\n{goal_text}", reserve=reserved_for_frontier)
+
+    if guardrails:
+        gr_lines: list[str] = []
+        for gr in guardrails[:4]:
+            line = f"- {_trim_text(gr.message, 90)}"
+            cand = "## Guardrails\n" + "\n".join(gr_lines + [line])
+            if len(cand) <= 220:
+                gr_lines.append(line)
+            else:
+                omitted += 1
+        if gr_lines:
+            try_append_block(
+                "## Guardrails\n" + "\n".join(gr_lines),
+                reserve=reserved_for_frontier,
+            )
+
+    if checkpoint is not None:
+        cp_lines: list[str] = []
+        cp_body = _excerpt(checkpoint, query, 220)
+        if cp_body:
+            cp_lines.append(cp_body)
+        if checkpoint_verified and checkpoint_evidence:
+            cp_lines.append(f"Verified evidence: {_trim_text(checkpoint_evidence, 110)}")
+        elif checkpoint_verified:
+            cp_lines.append("Status: verified checkpoint.")
+        elif checkpoint_evidence:
+            cp_lines.append(f"Evidence: {_trim_text(checkpoint_evidence, 110)} (agent-approved)")
+        elif not checkpoint_is_baseline:
+            cp_lines.append("Evidence: none recorded (agent-approved, unverified)")
+
+        if dirty_files and not inspecting:
+            shown = ", ".join(dirty_files[:3])
+            extra = f" (+{len(dirty_files) - 3} more)" if len(dirty_files) > 3 else ""
+            cp_lines.append(
+                f"Workspace: unvalidated edits in {shown}{extra} (accept if verified, reject if failed, suspend if pausing)."
+            )
+            if duplicate_warning:
+                cp_lines.append(
+                    f'WARNING: Current workspace matches a previously rejected experiment ("{_trim_text(duplicate_warning, 90)}").'
+                )
+        elif not inspecting:
+            cp_lines.append("Workspace: clean at checkpoint.")
+
+        if active_trying or active_intent:
+            focus_parts = [p for p in (active_trying, active_intent) if p]
+            cp_lines.append(f"Active focus: {_trim_text(' — '.join(focus_parts), 90)}")
+
+        cp_block = "## Current checkpoint\n" + "\n".join(cp_lines)
+        if not try_append_block(cp_block, reserve=reserved_for_frontier):
+            minimal_cp = "## Current checkpoint\n" + "\n".join(cp_lines[:2])
+            try_append_block(minimal_cp, reserve=reserved_for_frontier)
+
+    if suspended:
+        susp_lines: list[str] = []
+        for s in suspended[:3]:
+            tag = f"[{_trim_text(s['tried'], 24)}] " if s.get("tried") else ""
+            head = _trim_text((s.get("message") or "").splitlines()[0], 80)
+            line = f"- {tag}{head} (call resume to load)"
+            cand = "## Suspended work\n" + "\n".join(susp_lines + [line])
+            if len(cand) <= 200:
+                susp_lines.append(line)
+            else:
+                omitted += 1
+        if susp_lines:
+            if not try_append_block(
+                "## Suspended work\n" + "\n".join(susp_lines),
+                reserve=reserved_for_frontier,
+            ):
+                omitted += len(susp_lines)
+
+    if rejected:
+        # Show most recent failures while keeping order clear; summarize earlier ones if capped.
+        rej_lines: list[str] = []
+        shown_rej = list(reversed(rejected))
+        included = 0
+        for r in shown_rej:
+            tried_str = r.get("tried")
+            if tried_str and r.get("exhausted"):
+                tag = f"[{_trim_text(tried_str, 24)}, exhausted] "
+            elif tried_str:
+                tag = f"[{_trim_text(tried_str, 24)}] "
+            else:
+                tag = ""
+            head = _trim_text((r.get("message") or "").splitlines()[0], 88)
+            ev = (
+                f" (evidence: {_trim_text(r['evidence'], 52)})"
+                if r.get("evidence")
+                else ""
+            )
+            rep = f" (x{r['repeat_count']})" if r.get("repeat_count", 1) > 1 else ""
+            line = f"- {tag}{head}{ev}{rep}"
+            cand_lines = [line, *rej_lines]
+            extra_earlier = len(rejected) - (included + 1)
+            if extra_earlier > 0:
+                cand_lines.insert(0, f"(+{extra_earlier} earlier failed attempts)")
+            cand_block = "## Known failed experiments\n" + "\n".join(cand_lines)
+            sep = 2 if sections else 0
+            if current_len() + sep + len(cand_block) + reserved_for_frontier + 42 <= max_chars:
+                rej_lines.insert(0, line)
+                included += 1
+            else:
+                omitted += 1
+        if rej_lines:
+            missed = len(rejected) - included
+            if missed > 0:
+                rej_lines.insert(0, f"(+{missed} earlier failed attempts)")
+            try_append_block(
+                "## Known failed experiments\n" + "\n".join(rej_lines),
+                reserve=reserved_for_frontier,
+            )
+
+    if frontier_block:
+        if not try_append_block(frontier_block, reserve=0):
+            # Fallback single-line frontier if tight max_chars=256
+            short_front = "## Exploration frontier\n" + frontier_lines[0]
+            try_append_block(short_front, reserve=0)
+
+    if related:
+        cp_id = checkpoint.id if checkpoint else None
+        rel_lines: list[str] = []
+        for item in related:
+            if item.id == cp_id:
+                continue
+            line = f"- {_trim_text(_headline(item, 84), 84)}"
+            cand_block = "## Related\n" + "\n".join(rel_lines + [line])
+            sep = 2 if sections else 0
+            if current_len() + sep + len(cand_block) + 42 <= max_chars:
+                rel_lines.append(line)
+            else:
+                omitted += 1
+        if rel_lines:
+            try_append_block("## Related\n" + "\n".join(rel_lines), reserve=0)
+
+    if omitted:
+        note = f"({omitted} omitted; use memory history/find.)"
+        if current_len() + 2 + len(note) <= max_chars:
+            sections.append(note)
+
     return "\n\n".join(sections)
 
 

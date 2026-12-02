@@ -67,10 +67,14 @@ later branch commits and live `git diff` — stamping `[stale]` if any file drif
   (`_snapshot=False`). Default queries hide both tombstone and target; `include_historical=True`
   can still retrieve them.
 
-## Snapshot movement (`inspect` & `branch`)
+## Snapshot movement & transactional experiments
 
-Both refuse to run if working files have unsaved changes relative to `.agent_memory` `HEAD`.
-- `memory_inspect(id)` performs a forced detached checkout and writes `.agent_memory/INSPECTING`,
-  blocking all saves until `memory_inspect_done()` restores the home branch.
-- `memory_branch(id, name, label)` saves `label` as a summary on the old branch, then
-  checks out `id` onto branch `name` (or resumes an existing branch at that tip).
+- **Transactional lifecycle (`begin`, `accept`, `reject`, `suspend`, `resume`, `backtrack`, `check`):**
+  - `accept` advances the checkpoint spine on the home branch (requiring modified workspace files unless `allow_empty=True`, and distinguishing explicit `evidence` from assertions).
+  - `reject` uses an isolated `TX_INDEX`, `git commit-tree`, atomic `git update-ref` (`refs/heads/rejected/*`), and a write-ahead `RECOVERY_TX` journal to snapshot the failed workspace *before* restoring the active checkpoint via `git read-tree --reset -u` (never touching excluded files). `tried` options become `partially_explored` unless `exhausted=True` is explicitly set.
+  - `suspend` archives interrupted work onto `refs/heads/suspended/*` without marking it failed; `resume` reloads it onto the working tree.
+  - `backtrack` steps back to the nearest ancestor checkpoint with open frontier options.
+  - `check` hashes `(base_id, tree_id, context_hash)` via a temporary index to catch duplicate experiments before execution.
+- **Manual snapshot navigation (`inspect` & `branch`):**
+  - `memory_inspect(id)` performs a forced detached checkout and writes `.agent_memory/INSPECTING`, blocking all writes until `memory_inspect_done()` restores the home branch.
+  - `memory_branch(id, name, label)` saves `label` as a summary on the old branch, then checks out `id` onto branch `name` (or resumes an existing branch at that tip).
